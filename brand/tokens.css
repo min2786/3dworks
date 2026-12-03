@@ -1,0 +1,36 @@
+/* SID 브랜드 토큰 — 3dworks 웹 대시보드·리포트·텔레그램 카드 공통 */
+:root {
+  /* 브랜드 */
+  --sid-lime: #B5D334;        /* 로고 마크 메인 라임 */
+  --sid-yellow: #ECE51C;      /* 마크 중심 하이라이트 옐로 */
+  --sid-pale: #E8E98C;        /* 마크 반투명 면 */
+  --sid-charcoal: #404040;    /* 워드마크 'sid' */
+  --sid-gradient: linear-gradient(135deg, #B5D334 0%, #D9E02A 55%, #ECE51C 100%);
+
+  /* 화면 (다크 기본: 렌더 모니터링은 하루 종일 켜 두는 화면) */
+  --bg: #1E1E1E;
+  --surface: #2A2A2A;
+  --surface-2: #343434;
+  --line: #404040;
+  --text: #F2F2F2;
+  --text-dim: #A8A8A8;
+
+  /* 상태 (라임=정상, 옐로=진행, 그 외는 브랜드와 겹치지 않는 색) */
+  --st-done: var(--sid-lime);
+  --st-running: var(--sid-yellow);
+  --st-queued: #5E5E5E;
+  --st-skipped: #3A3A3A;
+  --st-warn: #F5A524;
+  --st-error: #E5484D;
+
+  /* 형태: 워드마크의 45도 모서리 컷 */
+  --cut: 10px;
+  --font-latin: "Saira", "Pretendard", sans-serif;   /* 영문·숫자: 로고처럼 각진 지오메트릭 */
+  --font-ko: "Pretendard", "Malgun Gothic", sans-serif;
+}
+
+/* 카드: 's'의 왼쪽 위, 'd'의 오른쪽 아래처럼 모서리를 45도로 자름 */
+.sid-cut {
+  clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)),
+                     calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
+}
