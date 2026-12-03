@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""SID Render Monitor - 공용 도우미 (프로세스 감시, 썸네일, 프레임 계산 등)"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+try:
+    import psutil
+except ImportError:  # psutil 이 없으면 크래시/CPU 감시를 끈다
+    psutil = None
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+IMG_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".tga", ".bmp", ".exr"}
+PIL_EXT = IMG_EXT - {".exr"}
+VID_EXT = {".mov", ".mp4", ".avi", ".mkv", ".mxf"}
+
+
+# ---------------------------------------------------------------- 경로 / 형식
+def norm(p):
+    return (p or "").replace("\\", "/")
+
+
+def basename(p):
+    return norm(p).rstrip("/").rsplit("/", 1)[-1]
+
+
+def dirname(p):
+    p = norm(p)
+    return p.rsplit("/", 1)[0] if "/" in p else ""
+
+
+def fmt_dur(sec):
+    sec = int(max(0, sec or 0))
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    if h:
+        return f"{h}시간 {m}분"
+    if m:
+        return f"{m}분 {s}초"
+    return f"{s}초"
+
+
+# ---------------------------------------------------------------- 프레임 수 계산
+def parse_pickup(s):
+    """3ds Max 'Frames' 입력(예: '1,3,5-12')의 프레임 수."""
+    total = 0
+    for part in re.split(r"[,;\s]+", (s or "").strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"(-?\d+)-(-?\d+)", part)
+        if m:
+            total += abs(int(m[2]) - int(m[1])) + 1
+        elif re.fullmatch(r"-?\d+", part):
+            total += 1
+    return total or None
+
+
+def expected_frames(e):
+    if e.get("expected") not in (None, -1, ""):
+        return int(e["expected"])
+    try:
+        t = int(e.get("timetype", 0))
+        nth = max(1, int(e.get("nth", 1) or 1))
+        if t == 1:
+            return 1
+        if t == 2:
+            return (int(e["aend"]) - int(e["astart"])) // nth + 1
+        if t == 3:
+            return (int(e["rend"]) - int(e["rstart"])) // nth + 1
+        if t == 4:
+            return parse_pickup(e.get("pickup", ""))
+    except (KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+def count_sequence_frames(outputs, since):
+    """AE 이미지 시퀀스 출력('name_[#####].png')에서 렌더 시작 이후 생긴 파일 수."""
+    total, tracked = 0, False
+    for o in outputs:
+        name = basename(o)
+        m = re.search(r"\[#+\]", name)
+        if not m:
+            continue
+        tracked = True
+        prefix, suffix = name[: m.start()], name[m.end():].lower()
+        try:
+            for ent in os.scandir(dirname(o) or "."):
+                n = ent.name
+                if n.startswith(prefix) and n.lower().endswith(suffix) and ent.stat().st_mtime >= since:
+                    total += 1
+        except OSError:
+            pass
+    return total if tracked else None
+
+
+# ---------------------------------------------------------------- 이미지
+def newest_image(outputs, since):
+    """출력 폴더에서 렌더 시작 이후 가장 최근에 생긴 이미지/영상 파일."""
+    best = None
+    seen = set()
+    for o in outputs:
+        d = dirname(o)
+        if not d or d in seen or not os.path.isdir(d):
+            continue
+        seen.add(d)
+        try:
+            for ent in os.scandir(d):
+                if not ent.is_file():
+                    continue
+                if os.path.splitext(ent.name)[1].lower() not in IMG_EXT | VID_EXT:
+                    continue
+                mt = ent.stat().st_mtime
+                if mt >= since and (best is None or mt > best[0]):
+                    best = (mt, ent.path)
+        except OSError:
+            pass
+    return best[1] if best else None
+
+
+def make_thumbnail(src, dest_dir, max_side=1280):
+    """알림에 붙일 작은 JPG 를 만든다. 실패하면 None."""
+    src = Path(src)
+    ext = src.suffix.lower()
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"thumb_{int(time.time() * 1000)}.jpg"
+    if ext in VID_EXT:
+        return _video_thumb(src, dest, max_side)
+    if Image is None or ext not in PIL_EXT:
+        return None
+    try:
+        with Image.open(src) as im:
+            im.load()
+            if im.mode in ("I;16", "I;16B", "I;16L", "I"):
+                im = im.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+            if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+                im = im.convert("RGBA")
+                bg = Image.new("RGB", im.size, (40, 40, 40))
+                bg.paste(im, mask=im.split()[3])
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            im.thumbnail((max_side, max_side))
+            im.save(dest, "JPEG", quality=85)
+        return str(dest)
+    except Exception:
+        return None
+
+
+def _video_thumb(src, dest, max_side):
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    flags = 0x08000000 if sys.platform == "win32" else 0  # 콘솔 창 숨김
+    try:
+        subprocess.run(
+            [ff, "-y", "-loglevel", "error", "-sseof", "-1", "-i", str(src),
+             "-frames:v", "1", "-vf", f"scale='min({max_side},iw)':-2", str(dest)],
+            timeout=60, creationflags=flags, check=False)
+    except Exception:
+        return None
+    return str(dest) if dest.exists() else None
+
+
+def sample_image(dest_dir):
+    """--test 용 샘플 이미지."""
+    if Image is None:
+        return None
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    w, h = 640, 360
+    im = Image.new("RGB", (w, h))
+    px = im.load()
+    for x in range(w):
+        for y in range(h):
+            px[x, y] = (int(255 * x / w), int(120 + 80 * y / h), 200)
+    p = dest_dir / "sample_test.jpg"
+    im.save(p, "JPEG", quality=85)
+    return str(p)
+
+
+# ---------------------------------------------------------------- 프로세스 / 시스템
+class ProcWatch:
+    """프로세스가 살아 있는지, CPU 를 얼마나 쓰는지(전체 대비 %) 확인."""
+
+    def __init__(self, names):
+        self.names = {n.lower() for n in names}
+        self.procs = {}
+        self.alive = True
+        self.cpu = None
+        self.ncpu = (psutil.cpu_count() or 1) if psutil else 1
+
+    def sample(self):
+        if psutil is None or not self.names:
+            self.alive, self.cpu = True, None
+            return
+        seen = {}
+        for p in psutil.process_iter(["name"]):
+            if (p.info.get("name") or "").lower() in self.names:
+                seen[p.pid] = self.procs.get(p.pid, p)
+        total, fresh = 0.0, False
+        for pid, p in seen.items():
+            try:
+                if pid not in self.procs:
+                    p.cpu_percent(None)  # 첫 측정은 기준값만 잡음
+                    fresh = True
+                else:
+                    total += p.cpu_percent(None)
+            except psutil.Error:
+                pass
+        self.procs = seen
+        self.alive = bool(seen)
+        self.cpu = None if (fresh or not seen) else total / self.ncpu
+
+
+_sleep_state = None
+
+
+def prevent_sleep(active):
+    """렌더 중에는 윈도우 절전 모드 진입을 막는다."""
+    global _sleep_state
+    if sys.platform != "win32" or active == _sleep_state:
+        return
+    import ctypes
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if active else 0))
+    _sleep_state = active
+
+
+def drive_root(p):
+    p = norm(p)
+    if re.match(r"^[A-Za-z]:", p):
+        return p[:2].upper() + "/"
+    if p.startswith("//"):  # 네트워크 경로 //server/share
+        parts = p.split("/")
+        return "/".join(parts[:4]) + "/" if len(parts) >= 4 else p
+    d = dirname(p)
+    while d and not os.path.isdir(d):
+        d = dirname(d)
+    return d or "/"
+
+
+def disk_free_gb(path):
+    try:
+        return shutil.disk_usage(path).free / (1024 ** 3)
+    except OSError:
+        return None
+
+
+def pid_alive(pid):
+    if not pid or psutil is None:
+        return False
+    try:
+        return psutil.pid_exists(int(pid))
+    except Exception:
+        return False
+
+
+def decode_console(b):
+    """aerender 출력은 윈도우 코드페이지(cp949)일 수 있다."""
+    import locale
+    for enc in ("utf-8", locale.getpreferredencoding(False) or "cp949", "cp949"):
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return b.decode("utf-8", "replace")

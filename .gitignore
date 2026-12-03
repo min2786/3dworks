@@ -1,0 +1,8 @@
+# 개인 설정·토큰 (절대 올리지 않기)
+agent/config.toml
+agent/data/
+__pycache__/
+*.pyc
+.wrangler/
+node_modules/
+.dev.vars

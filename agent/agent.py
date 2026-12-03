@@ -1,0 +1,618 @@
+# -*- coding: utf-8 -*-
+"""SID Render Monitor - 렌더 상태 감시 + 알림 에이전트
+
+3ds Max / After Effects 스크립트가 events 폴더에 남기는 이벤트를 읽고,
+렌더 시작·완료·중단·크래시·멈춤·디스크 부족을 메신저로 알린다.
+
+사용법
+  python agent.py                 에이전트 실행
+  python agent.py --test          알림 테스트 메시지 보내기
+  python agent.py --find-chat     텔레그램 chat_id 찾기
+  python agent.py --setup-kakao   카카오톡 '나에게 보내기' 연결
+"""
+import argparse
+import json
+import logging
+import os
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11 이상이 필요합니다.")
+import tomllib  # noqa: E402
+
+BASE = Path(__file__).resolve().parent
+DATA = BASE / "data"
+sys.path.insert(0, str(BASE))
+
+import monitor_utils as mu  # noqa: E402
+from notifiers import Outbox, build_notifiers  # noqa: E402
+
+log = logging.getLogger("sidrm")
+
+APP_LABEL = {"max": "3ds Max", "ae": "After Effects"}
+DEFAULT_ALERTS = {
+    "start_notify_after_seconds": 60,
+    "min_render_minutes": 2,
+    "progress_every_percent": 0,
+    "stall_minutes_min": 20,
+    "stall_factor": 3.0,
+    "disk_warn_gb": 20,
+    "stall_first_minutes": 30,
+}
+AE_FRAME = re.compile(r"PROGRESS:\s+\S+\s+\((\d+)\):")
+AE_ERROR = re.compile(r"(aerender ERROR|After Effects error|ERROR:)")
+DEFAULT_APPS = {
+    "max": {"process_names": ["3dsmax.exe"], "cpu_idle_check": True, "cpu_idle_percent": 5, "cpu_idle_minutes": 10},
+    "ae": {"process_names": ["AfterFX.exe", "aerender.exe"], "cpu_idle_check": True,
+           "cpu_idle_percent": 3, "cpu_idle_minutes": 15},
+}
+HELP = ("🤖 SID 렌더봇 명령어\n"
+        "/status - 지금 렌더 상황 (진행률, 남은 시간, 최신 프레임)\n"
+        "/help - 이 도움말")
+
+
+def setup_logging():
+    DATA.mkdir(exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    root = logging.getLogger("sidrm")
+    root.setLevel(logging.INFO)
+    fh = RotatingFileHandler(DATA / "agent.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+    if sys.stdout:  # pythonw 로 실행하면 콘솔이 없다
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        root.addHandler(sh)
+
+
+def load_config(path):
+    with open(path, "rb") as f:
+        cfg = tomllib.load(f)
+    cfg["alerts"] = {**DEFAULT_ALERTS, **cfg.get("alerts", {})}
+    apps = {k: dict(v) for k, v in DEFAULT_APPS.items()}
+    for k, v in cfg.get("apps", {}).items():
+        apps.setdefault(k, {}).update(v)
+    cfg["apps"] = apps
+    return cfg
+
+
+class Monitor:
+    def __init__(self, cfg):
+        g = cfg.get("general", {})
+        self.pc = g.get("pc_name") or socket.gethostname()
+        self.spool = Path(g.get("spool_dir", "C:/SIDRenderMonitor/events"))
+        self.spool.mkdir(parents=True, exist_ok=True)
+        self.poll = float(g.get("poll_seconds", 2))
+        self.alerts = cfg["alerts"]
+        self.apps = cfg["apps"]
+        self.outbox = Outbox(build_notifiers(cfg, DATA))
+        self.procs = {app: mu.ProcWatch(c.get("process_names", [])) for app, c in self.apps.items()}
+        self.jobs, self.history = {}, []
+        self.proc_missing, self.disk_alerted, self.children = {}, {}, {}
+        self._last_proc = self._last_disk = self._last_clean = 0.0
+        self.dirty = False
+        self.load_state()
+
+    # ------------------------------------------------------------ 상태 저장
+    def load_state(self):
+        p = DATA / "state.json"
+        if not p.exists():
+            return
+        try:
+            s = json.loads(p.read_text(encoding="utf-8"))
+            self.jobs, self.history = s.get("jobs", {}), s.get("history", [])
+            now = time.time()
+            for j in self.jobs.values():  # 에이전트가 꺼져 있던 시간은 멈춤으로 보지 않음
+                j["last_progress"] = j["last_busy"] = now
+            if self.jobs:
+                log.info("진행 중이던 렌더 %d건을 이어서 감시합니다", len(self.jobs))
+        except Exception as e:
+            log.warning("state.json 읽기 실패: %s", e)
+
+    def save_state(self):
+        if not self.dirty:
+            return
+        tmp = DATA / "state.json.tmp"
+        tmp.write_text(json.dumps({"jobs": self.jobs, "history": self.history}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, DATA / "state.json")
+        self.dirty = False
+
+    # ------------------------------------------------------------ 메인 루프
+    def run(self):
+        log.info("SID Render Monitor 시작 (PC: %s, 이벤트 폴더: %s)", self.pc, self.spool)
+        if not self.outbox.notifiers:
+            log.warning("활성화된 알림 채널이 없습니다. config.toml 의 [notify] 를 확인하세요.")
+        while True:
+            try:
+                self.step()
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                log.exception("처리 중 오류")
+            time.sleep(self.poll)
+
+    def step(self):
+        self.process_spool()
+        self.tick()
+        self.handle_commands()
+        self.outbox.flush()
+        mu.prevent_sleep(bool(self.jobs))
+        self.save_state()
+        self.cleanup()
+
+    def send(self, text, image=None):
+        log.info("알림: %s", text.splitlines()[0])
+        self.outbox.send(text, image)
+
+    # ------------------------------------------------------------ 이벤트
+    def process_spool(self):
+        for f in sorted(self.spool.glob("evt_*.json")):
+            try:
+                e = json.loads(f.read_text(encoding="utf-8-sig"))
+            except Exception as ex:
+                if time.time() - f.stat().st_mtime > 30:
+                    bad = self.spool / "bad"
+                    bad.mkdir(exist_ok=True)
+                    os.replace(f, bad / f.name)
+                    log.warning("읽을 수 없는 이벤트 파일을 bad 폴더로 옮김: %s (%s)", f.name, ex)
+                continue
+            try:
+                self.handle_event(e)
+            finally:
+                f.unlink(missing_ok=True)
+
+    def handle_event(self, e):
+        t = e.get("type")
+        if t == "start":
+            self.on_start(e)
+        elif t == "frame":
+            job = self.jobs.get(e.get("job"))
+            if job:
+                self.progress(job, int(e.get("n", 0)), time.time())
+        elif t == "end":
+            self.on_end(e)
+        elif t == "ae_request":
+            self.on_ae_request(e)
+        else:
+            log.warning("알 수 없는 이벤트: %s", e)
+
+    def on_start(self, e):
+        app, now = e.get("app", "max"), time.time()
+        for j in list(self.jobs.values()):
+            if j["app"] == app:  # 종료 이벤트를 못 받은 이전 작업 정리
+                self.finish(j, "unknown", now, notify=False)
+        tt = e.get("timetype")
+        frames_desc = (f"{e.get('astart')}~{e.get('aend')}" if tt == 2
+                       else f"{e.get('rstart')}~{e.get('rend')}" if tt == 3
+                       else (e.get("pickup") or "") if tt == 4 else "")
+        outputs = [o for o in e.get("outputs", []) if o]
+        job = {
+            "id": e["job"], "app": app, "scene": e.get("scene", ""), "outputs": outputs,
+            "expected": mu.expected_frames(e), "frames_desc": frames_desc, "items": e.get("items", []),
+            "renderer": e.get("renderer", ""), "done": 0, "started": now, "last_progress": now,
+            "last_busy": now, "frame_secs": [], "first_frame_sec": None, "status": "active",
+            "start_notified": False, "warned": None, "pct_sent": 0,
+            "seq_tracked": app == "ae" and any("[#" in mu.basename(o) for o in outputs),
+        }
+        self.jobs[job["id"]] = job
+        self.dirty = True
+        log.info("렌더 시작 감지: %s (%s, %s프레임)", self.scene(job), job["id"], job["expected"])
+
+    # ------------------------------------------------------------ After Effects (aerender 백그라운드 렌더)
+    def on_ae_request(self, e):
+        exe, proj = e.get("aerender", ""), e.get("project", "")
+        if not os.path.exists(exe) or not os.path.exists(proj):
+            self.send(f"❌ AE 렌더를 시작하지 못했어요 · {self.pc}\n프로젝트: {mu.basename(proj)}\n"
+                      f"aerender.exe 또는 프로젝트 파일을 찾을 수 없어요.")
+            return
+        self.on_start(dict(e, type="start", app="ae", scene=proj))
+        job = self.jobs[e["job"]]
+        logdir = DATA / "ae_logs"
+        logdir.mkdir(exist_ok=True)
+        log_path = logdir / f"{job['id']}.log"
+        flags = 0x08000000 if sys.platform == "win32" else 0  # 콘솔 창 숨김
+        with open(log_path, "wb") as lf:
+            p = subprocess.Popen([exe, "-project", proj], stdout=lf, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, creationflags=flags)
+        self.children[job["id"]] = p
+        job.update(managed=True, pid=p.pid, log=str(log_path), log_pos=0, comps_done=0, errors=[],
+                   seq_tracked=False, start_notified=True)
+        self.send(self.msg_start(job))
+
+    def poll_ae(self, job, now):
+        child = self.children.get(job["id"])
+        if child is not None:
+            rc = child.poll()
+            alive = rc is None
+        else:  # 에이전트가 재시작된 경우
+            rc, alive = None, mu.pid_alive(job.get("pid"))
+        try:
+            with open(job["log"], "rb") as f:
+                f.seek(job["log_pos"])
+                data = f.read()
+        except OSError:
+            data = b""
+        if alive:
+            data = data[: data.rfind(b"\n") + 1]  # 완성된 줄만 읽기
+        job["log_pos"] += len(data)
+        done = job["done"]
+        for ln in mu.decode_console(data).splitlines():
+            if AE_FRAME.search(ln):
+                done += 1
+            elif "Finished composition" in ln:
+                job["comps_done"] += 1
+            elif AE_ERROR.search(ln):
+                job["errors"] = (job["errors"] + [ln.strip()])[-5:]
+        if done > job["done"]:
+            self.progress(job, done, now)
+        if alive:
+            return
+        self.children.pop(job["id"], None)
+        exp, n_items = job["expected"], len(job.get("items", [])) or 1
+        finished = job["comps_done"] >= n_items or (exp and job["done"] >= exp)
+        if rc not in (None, 0) or (job["errors"] and not finished):
+            result = "error"
+        elif finished:
+            result = "ok"
+            if exp:
+                job["done"] = exp
+        else:
+            result = "crash"
+        job["error"] = "\n".join(job["errors"][-3:]) or (f"aerender 종료 코드 {rc}" if rc not in (None, 0) else "")
+        self.finish(job, result, now)
+
+    def progress(self, job, n, now):
+        if n <= job["done"]:
+            return
+        delta, dt = n - job["done"], now - job["last_progress"]
+        if job["done"] == 0:
+            job["first_frame_sec"] = dt / delta  # 첫 프레임은 사전 계산이 포함돼 평균에서 뺌
+            if delta > 1:
+                job["frame_secs"] += [dt / delta] * min(delta - 1, 50)
+        else:
+            job["frame_secs"] = (job["frame_secs"] + [dt / delta] * min(delta, 50))[-50:]
+        job["done"], job["last_progress"], job["last_busy"] = n, now, now
+        self.dirty = True
+        if job["warned"]:
+            job["warned"] = None
+            self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}")
+        self.maybe_progress_msg(job)
+
+    def on_end(self, e):
+        job = self.jobs.get(e.get("job"))
+        if not job:
+            log.warning("시작 기록이 없는 종료 이벤트: %s", e.get("job"))
+            return
+        now = time.time()
+        if job["app"] == "max":
+            n = int(e.get("frames", 0) or 0)
+            if n > job["done"]:
+                job["warned"] = None
+                self.progress(job, n, now)
+            exp = job["expected"]
+            # 프레임 이벤트가 하나도 없으면(단일 이미지 등) 개수로 판단할 수 없어 완료로 본다
+            result = "ok" if (exp is None or job["done"] == 0 or job["done"] >= exp) else "partial"
+        else:
+            results = e.get("results", [])
+            job["results"], job["error"] = results, e.get("error", "")
+            st = [r.get("status") for r in results]
+            if job["error"] or "ERR_STOPPED" in st:
+                result = "error"
+            elif "USER_STOPPED" in st:
+                result = "stopped"
+            elif st and all(s == "DONE" for s in st):
+                result = "ok"
+                if job["expected"]:
+                    job["done"] = job["expected"]
+            else:
+                result = "partial"
+        self.finish(job, result, now, thumb=e.get("thumb"))
+
+    def finish(self, job, result, now, thumb=None, notify=True):
+        job.update(status="finished", result=result, ended=now)
+        self.jobs.pop(job["id"], None)
+        self.proc_missing.pop(job["id"], None)
+        self.history = (self.history + [job])[-20:]
+        self.dirty = True
+        dur = now - job["started"]
+        log.info("렌더 종료: %s → %s (%s)", self.scene(job), result, mu.fmt_dur(dur))
+        if not notify:
+            return
+        if result == "ok" and dur < self.alerts["min_render_minutes"] * 60 and not job["start_notified"]:
+            return  # 짧은 테스트 렌더는 조용히 넘어감
+        image = None
+        src = thumb if thumb and os.path.exists(thumb) else mu.newest_image(job["outputs"], job["started"] - 5)
+        if src:
+            image = mu.make_thumbnail(src, DATA / "thumbs")
+        self.send(self.msg_end(job, result, dur), image)
+
+    # ------------------------------------------------------------ 주기 점검
+    def tick(self):
+        now = time.time()
+        a = self.alerts
+        sampled = False
+        if self.jobs and now - self._last_proc >= 5:
+            for pw in self.procs.values():
+                pw.sample()
+            self._last_proc, sampled = now, True
+
+        for job in list(self.jobs.values()):
+            el = now - job["started"]
+            cfg = self.apps.get(job["app"], {})
+            managed = job.get("managed", False)
+            pw = None if managed else self.procs.get(job["app"])
+
+            if managed:
+                self.poll_ae(job, now)
+                if job["status"] != "active":
+                    continue
+                if not job["warned"] and job["done"] == 0 and el > a["stall_first_minutes"] * 60:
+                    job["warned"] = "stall"
+                    self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
+                              f"시작 후 {mu.fmt_dur(el)} 동안 완료된 프레임이 없어요.")
+
+            if not job["start_notified"] and el >= a["start_notify_after_seconds"]:
+                job["start_notified"] = True
+                self.dirty = True
+                self.send(self.msg_start(job))
+
+            if job["seq_tracked"] and now - job.get("_scan", 0) >= 10:
+                job["_scan"] = now
+                n = mu.count_sequence_frames(job["outputs"], job["started"] - 2)
+                if n:
+                    self.progress(job, n, now)
+
+            if pw and sampled:
+                if not pw.alive:  # 렌더 중 프로그램이 사라짐 → 크래시
+                    first = self.proc_missing.setdefault(job["id"], now)
+                    if now - first >= 8:
+                        self.finish(job, "crash", now)
+                    continue
+                self.proc_missing.pop(job["id"], None)
+                if pw.cpu is not None and pw.cpu >= cfg.get("cpu_idle_percent", 5):
+                    job["last_busy"] = now
+                    if job["warned"] == "idle":
+                        job["warned"] = None
+                        self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}")
+
+            if (not job["warned"] and job["done"] >= 1 and job["expected"] != 1
+                    and (job["app"] == "max" or job["seq_tracked"] or managed)):
+                avg = self.avg_frame(job)
+                limit = max(a["stall_minutes_min"] * 60, a["stall_factor"] * avg)
+                if now - job["last_progress"] > limit:
+                    job["warned"] = "stall"
+                    self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
+                              f"마지막 프레임 이후 {mu.fmt_dur(now - job['last_progress'])} 동안 새 프레임 없음"
+                              f" (평소 프레임당 {mu.fmt_dur(avg)})\n진행: {self.frames_str(job)}")
+
+            idle_min = cfg.get("cpu_idle_minutes", 10)
+            if (not job["warned"] and cfg.get("cpu_idle_check", True) and pw and pw.alive
+                    and now - job["last_busy"] > idle_min * 60):
+                job["warned"] = "idle"
+                self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
+                          f"{APP_LABEL.get(job['app'], job['app'])} CPU 사용률이 {idle_min}분째 "
+                          f"{cfg.get('cpu_idle_percent', 5)}% 미만이에요. 오류 창이 떠 있는지 확인해 주세요.\n"
+                          f"경과: {mu.fmt_dur(el)}")
+
+        if self.jobs and now - self._last_disk >= 60:
+            self._last_disk = now
+            self.check_disk(now)
+
+    def check_disk(self, now):
+        limit = self.alerts["disk_warn_gb"]
+        if not limit:
+            return
+        drives = {}
+        for job in self.jobs.values():
+            for o in job["outputs"]:
+                drives.setdefault(mu.drive_root(o), job)
+        for root, job in drives.items():
+            free = mu.disk_free_gb(root)
+            if free is not None and free < limit and now - self.disk_alerted.get(root, 0) > 6 * 3600:
+                self.disk_alerted[root] = now
+                self.send(f"💾 디스크 공간 부족 · {self.pc}\n{root} 남은 용량 {free:.1f}GB (기준 {limit}GB)\n"
+                          f"렌더 중: {self.scene(job)}")
+
+    def maybe_progress_msg(self, job):
+        step, exp = self.alerts["progress_every_percent"], job["expected"]
+        if not step or not exp or exp <= 1 or not job["start_notified"]:
+            return
+        mark = int(job["done"] * 100 / exp) // step * step
+        if job["pct_sent"] < mark < 100:
+            job["pct_sent"] = mark
+            eta = self.eta(job)
+            self.send(f"⏳ 렌더 {mark}% · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)} · "
+                      f"경과 {mu.fmt_dur(time.time() - job['started'])}"
+                      + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else ""))
+
+    # ------------------------------------------------------------ 명령
+    def handle_commands(self):
+        for n, cmd in self.outbox.poll_commands():
+            c = cmd.strip().lower().split("@")[0]
+            if c in ("/status", "status", "상태", "/상태", "렌더"):
+                img = None
+                for job in self.jobs.values():
+                    src = mu.newest_image(job["outputs"], job["started"] - 5)
+                    if src:
+                        img = mu.make_thumbnail(src, DATA / "thumbs")
+                        break
+                self.outbox.send(self.msg_status(), img, only=n)
+            elif c in ("/help", "/start", "도움", "/도움"):
+                self.outbox.send(HELP, only=n)
+
+    # ------------------------------------------------------------ 문구
+    def scene(self, job):
+        label = APP_LABEL.get(job["app"], job["app"])
+        name = mu.basename(job["scene"]) if job["scene"] else ""
+        if job["app"] == "ae":
+            comps = [i.get("name", "") for i in job.get("items", [])]
+            comp = (comps[0] + (f" 외 {len(comps) - 1}개" if len(comps) > 1 else "")) if comps else ""
+            return f"{label} · {name or '(저장 안 된 프로젝트)'}" + (f" · {comp}" if comp else "")
+        return f"{label} · {name or '(저장 안 된 씬)'}"
+
+    def out_dir(self, job):
+        d = mu.dirname(job["outputs"][0]) if job["outputs"] else ""
+        return d.replace("/", "\\") if d[1:2] == ":" else (d or "(파일 저장 안 함)")
+
+    def avg_frame(self, job):
+        if job["frame_secs"]:
+            return statistics.mean(job["frame_secs"])
+        return job["first_frame_sec"] or 0
+
+    def eta(self, job):
+        exp, done = job["expected"], job["done"]
+        if not exp or exp <= 1 or done < 1:
+            return None
+        return self.avg_frame(job) * max(0, exp - done)
+
+    def frames_str(self, job):
+        exp, done = job["expected"], job["done"]
+        if exp == 1:
+            return "단일 이미지"
+        if exp:
+            return f"{done}/{exp} 프레임 ({int(done * 100 / exp)}%)"
+        return f"{done} 프레임"
+
+    def msg_start(self, job):
+        exp = job["expected"]
+        if exp == 1:
+            frames = "단일 이미지"
+        elif exp:
+            frames = f"총 {exp}프레임" + (f" ({job['frames_desc']})" if job["frames_desc"] else "")
+        else:
+            frames = "프레임 수 확인 불가"
+        r = f" · {job['renderer']}" if job.get("renderer") else ""
+        msg = f"🎬 렌더 시작 · {self.pc}\n{self.scene(job)}{r}\n{frames}\n출력: {self.out_dir(job)}"
+        if job["app"] == "max" and not job["outputs"]:
+            msg += "\n⚠️ 출력 파일 저장이 꺼져 있어요! 렌더 결과가 파일로 남지 않습니다."
+        return msg
+
+    def msg_end(self, job, result, dur):
+        head = {"ok": "✅ 렌더 완료", "partial": "⏹️ 렌더 중단됨", "stopped": "⏹️ 렌더 중지됨 (사용자)",
+                "error": "❌ 렌더 오류", "crash": f"💥 {APP_LABEL.get(job['app'], '')}이(가) 렌더 중에 종료됐어요 (크래시 의심)"}
+        lines = [f"{head.get(result, '렌더 종료')} · {self.pc}", self.scene(job)]
+        if result == "ok":
+            exp = job["expected"]
+            detail = "단일 이미지" if exp == 1 else (f"{job['done']} 프레임" if job["done"] else "")
+            avg = self.avg_frame(job)
+            parts = [p for p in (detail, f"소요 {mu.fmt_dur(dur)}",
+                                 f"프레임당 평균 {mu.fmt_dur(avg)}" if exp != 1 and avg else "") if p]
+            lines.append(" · ".join(parts))
+            lines.append(f"출력: {self.out_dir(job)}")
+        else:
+            lines.append(f"{self.frames_str(job)}까지 진행 · 경과 {mu.fmt_dur(dur)}")
+            if result == "partial":
+                lines.append("사용자가 취소했거나 오류로 멈췄어요.")
+            for r in job.get("results", []):
+                if r.get("status") != "DONE":
+                    lines.append(f"- {r.get('name')}: {r.get('status')}")
+            if job.get("error"):
+                lines.append(f"오류: {job['error'][:300]}")
+            if result == "crash":
+                lines.append("PC에서 프로그램 상태를 확인해 주세요.")
+        return "\n".join(lines)
+
+    def msg_status(self):
+        now = time.time()
+        lines = [f"📊 {self.pc} 렌더 상황"]
+        if not self.jobs:
+            lines.append("지금 진행 중인 렌더가 없어요.")
+        for job in self.jobs.values():
+            eta = self.eta(job)
+            lines.append(f"• {self.scene(job)}\n  {self.frames_str(job)} · 경과 {mu.fmt_dur(now - job['started'])}"
+                         + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else "")
+                         + ("\n  ⚠️ 멈춘 것 같아요" if job["warned"] else ""))
+        if self.history:
+            h = self.history[-1]
+            icon = {"ok": "✅", "crash": "💥", "error": "❌"}.get(h.get("result"), "⏹️")
+            lines.append(f"최근 종료: {icon} {self.scene(h)} ({mu.fmt_dur(now - h.get('ended', now))} 전)")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------ 정리
+    def cleanup(self):
+        now = time.time()
+        if now - self._last_clean < 3600:
+            return
+        self._last_clean = now
+        for folder, pattern in ((DATA / "thumbs", "thumb_*.jpg"), (self.spool, "thumb_*.jpg")):
+            for f in folder.glob(pattern) if folder.exists() else []:
+                if now - f.stat().st_mtime > 86400 and not any(m["image"] == str(f) for m in self.outbox.queue):
+                    f.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- 실행
+def single_instance():
+    """에이전트가 두 번 실행돼 알림이 중복되지 않도록 막는다."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 47831))
+    except OSError:
+        return None
+    return s
+
+
+def cmd_test(cfg):
+    ob = Outbox(build_notifiers(cfg, DATA))
+    if not ob.notifiers:
+        print("활성화된 알림 채널이 없습니다. config.toml 의 [notify] 를 확인하세요.")
+        return 1
+    pc = cfg.get("general", {}).get("pc_name") or socket.gethostname()
+    ob.send(f"🔔 SID 렌더봇 테스트 · {pc}\n알림이 정상적으로 연결됐어요!", mu.sample_image(DATA / "thumbs"))
+    if ob.queue:
+        print(f"전송 실패: {ob.last_error}")
+        return 1
+    print("테스트 메시지를 보냈습니다. 메신저를 확인해 주세요.")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="SID Render Monitor")
+    ap.add_argument("--config", default=str(BASE / "config.toml"))
+    ap.add_argument("--test", action="store_true", help="알림 테스트")
+    ap.add_argument("--find-chat", action="store_true", help="텔레그램 chat_id 찾기")
+    ap.add_argument("--setup-kakao", action="store_true", help="카카오톡 나에게 보내기 연결")
+    args = ap.parse_args()
+
+    cfg_path = Path(args.config)
+    if not cfg_path.exists():
+        print(f"설정 파일이 없습니다: {cfg_path}\nconfig.example.toml 을 config.toml 로 복사한 뒤 값을 채워 주세요.")
+        return 1
+    cfg = load_config(cfg_path)
+    DATA.mkdir(exist_ok=True)
+
+    if args.find_chat:
+        from notifiers.telegram import find_chats
+        token = cfg.get("notify", {}).get("telegram", {}).get("bot_token", "")
+        if not token:
+            print("config.toml 에 텔레그램 bot_token 을 먼저 입력하세요.")
+            return 1
+        chats = find_chats(token)
+        if not chats:
+            print("메시지가 없습니다. 텔레그램에서 봇(또는 봇이 있는 그룹)에 아무 메시지나 보낸 뒤 다시 실행하세요.")
+        for cid, name in chats.items():
+            print(f"chat_id = {cid}    ({name})")
+        return 0
+    if args.setup_kakao:
+        from notifiers.kakao_me import setup
+        setup(cfg.get("notify", {}).get("kakao_me", {}), DATA)
+        return 0
+    if args.test:
+        return cmd_test(cfg)
+
+    lock = single_instance()
+    if lock is None:
+        print("에이전트가 이미 실행 중입니다.")
+        return 0
+    setup_logging()
+    Monitor(cfg).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

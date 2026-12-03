@@ -1,0 +1,47 @@
+# SID Render Monitor 설정 파일
+# 이 파일을 복사해 config.toml 로 이름을 바꾼 뒤 값을 채워 주세요.
+
+[general]
+pc_name = ""                                # 알림에 표시할 PC 이름 (비워 두면 컴퓨터 이름)
+spool_dir = "C:/SIDRenderMonitor/events"    # 3ds Max·AE 스크립트와 같은 경로여야 함
+poll_seconds = 2
+
+[alerts]
+start_notify_after_seconds = 60   # 이 시간 이상 계속되는 렌더만 '시작' 알림 (짧은 테스트 렌더 무시)
+min_render_minutes = 2            # 이보다 짧게 끝난 렌더는 완료 알림 생략
+progress_every_percent = 25       # 25%마다 진행 알림. 0이면 끔
+stall_minutes_min = 20            # 새 프레임이 이 시간 넘게 안 나오면 '멈춤' 경고 (최소값)
+stall_factor = 3.0                # 또는 평균 프레임 시간 x 이 배수 중 큰 값
+stall_first_minutes = 30          # AE 백그라운드 렌더: 첫 프레임이 이 시간 넘게 안 나오면 경고
+disk_warn_gb = 20                 # 출력 드라이브 남은 용량 경고 기준 (GB)
+
+[apps.max]
+process_names = ["3dsmax.exe"]
+cpu_idle_check = true             # V-Ray GPU 렌더를 주로 쓰면 false 로
+cpu_idle_percent = 5              # 렌더 중 CPU 사용률이 이 값 미만으로
+cpu_idle_minutes = 10             # 이 시간 넘게 이어지면 '멈춤' 경고
+
+[apps.ae]
+process_names = ["AfterFX.exe"]
+cpu_idle_check = false
+
+[notify]
+# 알림 받을 채널. 여러 개 넣으면 모두에게 보냄: "telegram", "discord", "slack", "kakao_me", "console"
+enabled = ["telegram"]
+
+[notify.telegram]
+bot_token = ""     # BotFather 에서 받은 토큰
+chat_id = ""       # start_agent.bat --find-chat 으로 확인
+commands = true    # /status 같은 명령에 응답
+
+[notify.discord]
+webhook_url = ""
+
+[notify.slack]
+webhook_url = ""
+
+[notify.kakao_me]
+rest_api_key = ""
+client_secret = ""
+redirect_uri = "http://localhost:5000"
+link_url = ""
