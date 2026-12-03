@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""렌더 대기열: 데이터(queue.json) + 실행 엔진.
+"""렌더링 대기열: 데이터(queue.json) + 실행 엔진.
 
 - 파일(.max)을 등록하면 백그라운드(3dsmaxbatch)로 씬을 열어 사전 점검(카메라·프레임·출력·누락 파일)을 한다.
-- 파일 아래 카메라마다 렌더 작업(task)이 생기고, 체크된 작업을 우선순위대로 하나씩 백그라운드 렌더한다.
-- 렌더는 항상 '최신 저장본'(등록한 경로의 현재 파일)으로 한다.
+- 파일 아래 카메라마다 렌더링 작업(task)이 생기고, 체크된 작업을 우선순위대로 하나씩 백그라운드 렌더링한다.
+- 렌더링은 항상 '최신 저장본'(등록한 경로의 현재 파일)으로 한다.
 - 문제가 생기면 정책에 따라 건너뛰거나 한 번 더 시도한 뒤 다음 순서로 넘어간다.
 """
 import glob
@@ -21,7 +21,7 @@ log = logging.getLogger("sidrm.queue")
 
 EXISTS = {"backup": "백업 후 새로", "skip": "기존 프레임 건너뛰기", "overwrite": "덮어쓰기"}
 ON_FAIL = {"skip": "건너뛰고 다음", "retry": "1번 더 시도 후 건너뛰기", "stop": "대기열 멈춤"}
-STATUS = {"waiting": "대기", "rendering": "렌더 중", "done": "완료", "failed": "실패", "skipped": "건너뜀",
+STATUS = {"waiting": "대기", "rendering": "렌더링 중", "done": "완료", "failed": "실패", "skipped": "건너뜀",
           "stopped": "중지됨", "off": "제외"}
 SCAN = {"pending": "로드 대기", "scanning": "로드 중…", "done": "로드 완료", "failed": "로드 실패"}
 
@@ -238,7 +238,7 @@ def check_summary(scan):
         warn.insert(0, f"누락 파일 {len(scan['missing'])}개: " + ", ".join(Path(m).name for m in scan["missing"][:3])
                     + (" …" if len(scan["missing"]) > 3 else ""))
     if not scan.get("cameras"):
-        warn.append("카메라가 없어요 (현재 뷰로 렌더)")
+        warn.append("카메라가 없어요 (현재 뷰로 렌더링)")
     return ("✅ 로드 완료" if not warn else f"⚠️ {warn[0]}"), warn
 
 
@@ -248,7 +248,7 @@ class QueueRunner:
         self.m = monitor
         self.store = QueueStore(app_dir)
         self.res = Path(resource_dir)
-        self.proc = None          # 렌더 중인 3dsmaxbatch
+        self.proc = None          # 렌더링 중인 3dsmaxbatch
         self.cur = None           # (file_id, task_id, job_id, 시작 시각)
         self.scan_proc = None
         self.scan_cur = None      # (file_id, 결과 파일, 시작 시각)
@@ -265,7 +265,7 @@ class QueueRunner:
                     f["scan"] = {"status": "pending"}
                 for t in f.get("tasks", []):
                     if t.get("status") == "rendering":
-                        t.update(status="waiting", message="에이전트가 다시 시작돼 처음부터 렌더해요")
+                        t.update(status="waiting", message="에이전트가 다시 시작돼 처음부터 렌더링해요")
             return q
         def fix_all(q):
             q["log_dir"] = str(self.spool_dir())  # 대기열 창에서 3ds Max 로그를 찾을 수 있게
@@ -318,7 +318,7 @@ class QueueRunner:
             self.finish_scan(fid, out)
             return
         if self.proc is not None:
-            return  # 렌더 중에는 점검을 미룬다 (같은 PC 자원 보호)
+            return  # 렌더링 중에는 점검을 미룬다 (같은 PC 자원 보호)
         q = self.store.load()
         f = next((x for x in sorted(q["files"], key=lambda x: x.get("order", 0))
                   if x["scan"].get("status") == "pending"), None)
@@ -372,7 +372,7 @@ class QueueRunner:
                 if f["id"] != fid:
                     continue
                 f["scan"] = res
-                if not f.get("tasks"):  # 처음 점검: 카메라마다 작업 생성 (렌더 카메라만 체크)
+                if not f.get("tasks"):  # 처음 점검: 카메라마다 작업 생성 (렌더링 카메라만 체크)
                     cams = res.get("cameras") or [""]
                     main = res.get("render_cam") or cams[0]
                     f["tasks"] = [{"id": new_id("t"), "camera": c, "enabled": c == main, "frames": "",
@@ -386,7 +386,7 @@ class QueueRunner:
         self.store.log("warn" if warns else "ok", f"로드 완료: {name} · 카메라 {len(res.get('cameras', []))}개"
                        + (" · " + " · ".join(warns) if warns else ""))
 
-    # ---------------------------------------------------- 렌더
+    # ---------------------------------------------------- 렌더링
     def step_render(self, now):
         if self.proc is not None:
             if self.proc.poll() is None:
@@ -397,7 +397,7 @@ class QueueRunner:
         if not q.get("running") or q.get("paused") or not in_window(q.get("schedule"), now):
             return
         if any(j["app"] == "max" and not j.get("batch") for j in self.m.jobs.values()):
-            return  # 직접 하는 렌더가 있으면 기다린다
+            return  # 직접 하는 렌더링이 있으면 기다린다
         nxt = next(((f, t) for f, t in ordered_tasks(q) if t.get("enabled") and t.get("status") == "waiting"
                     and f["scan"].get("status") == "done"), None)
         if not nxt:
@@ -443,7 +443,7 @@ class QueueRunner:
         except Exception as e:
             self.set_task(t["id"], status="failed", message=str(e), ended=now)
             self.store.edit(lambda q: q.update(paused=True) or q)
-            self.store.log("error", f"렌더를 시작하지 못했어요: {e}")
+            self.store.log("error", f"렌더링을 시작하지 못했어요: {e}")
             return
         self.cur = (f["id"], t["id"], job, now)
         self.m.on_start({"job": job, "app": "max", "scene": f["path"], "outputs": outputs, "timetype": 4,
@@ -451,8 +451,8 @@ class QueueRunner:
                          "renderer": f["scan"].get("renderer", ""), "batch": True, "task": t["id"],
                          "camera": t.get("camera", "")})
         self.set_task(t["id"], status="rendering", job=job, started=now, message="")
-        log.info("대기열 렌더 시작: %s [%s] %d프레임", Path(f["path"]).name, t.get("camera"), len(frames))
-        self.store.log("info", f"렌더 시작: {Path(f['path']).name} · {t.get('camera') or '현재 뷰'} · {len(frames)}프레임"
+        log.info("대기열 렌더링 시작: %s [%s] %d프레임", Path(f["path"]).name, t.get("camera"), len(frames))
+        self.store.log("info", f"렌더링 시작: {Path(f['path']).name} · {t.get('camera') or '현재 뷰'} · {len(frames)}프레임"
                                f" → {outputs[0] if outputs else '(씬 설정)'}")
 
     def finish_render(self, now):
@@ -472,21 +472,21 @@ class QueueRunner:
         label = f"{Path(_f['path']).name} · {t.get('camera') or '현재 뷰'}"
         if result == "ok":
             self.set_task(tid, status="done", ended=now, message="")
-            self.store.log("ok", f"렌더 완료: {label} ({fmt_dur(now - started)})")
+            self.store.log("ok", f"렌더링 완료: {label} ({fmt_dur(now - started)})")
             return
         if result == "stopped":
             self.set_task(tid, status="stopped", ended=now, message="원격으로 중지됨")
-            self.store.log("warn", f"렌더 중지: {label} · 대기열 일시정지")
+            self.store.log("warn", f"렌더링 중지: {label} · 대기열 일시정지")
             self.store.edit(lambda q: q.update(paused=True) or q)  # 중지하면 대기열도 멈춤
             return
-        why = (hist or {}).get("error") or ("3ds Max 백그라운드 렌더가 비정상 종료됐어요" if result in (None, "crash")
-                                           else "프레임이 다 렌더되지 않았어요")
+        why = (hist or {}).get("error") or ("3ds Max 백그라운드 렌더링이 비정상 종료됐어요" if result in (None, "crash")
+                                           else "프레임이 다 렌더링되지 않았어요")
         if rc not in (0, None) and not hist:
-            why = f"렌더를 시작하지 못했어요 (종료 코드 {rc}). 로그: {self.spool_dir() / ('render_' + tid + '.log')}"
+            why = f"렌더링을 시작하지 못했어요 (종료 코드 {rc}). 로그: {self.spool_dir() / ('render_' + tid + '.log')}"
         if hist and hist.get("expected"):
             why += f" ({hist.get('done', 0)}/{hist['expected']} 프레임까지 진행)"
         pol = q["defaults"].get("on_fail", "skip")
-        self.store.log("error", f"렌더 문제: {label} · {why}\n  3ds Max 로그: {self.spool_dir() / ('render_' + tid + '.log')}")
+        self.store.log("error", f"렌더링 문제: {label} · {why}\n  3ds Max 로그: {self.spool_dir() / ('render_' + tid + '.log')}")
         if pol == "retry" and not t.get("retried"):
             self.set_task(tid, status="waiting", retried=True, message=f"다시 시도: {why}")
             return
@@ -496,7 +496,7 @@ class QueueRunner:
         else:
             self.set_task(tid, status="skipped", ended=now, message=why)
         if not silent and pol != "stop":
-            return  # 렌더 오류 알림은 이미 보냄
+            return  # 렌더링 오류 알림은 이미 보냄
         self.m.send(f"⏭️ 대기열 항목 건너뜀 · {self.m.pc}\n{Path(_f['path']).name} [{t.get('camera')}]\n{why}"
                     if pol != "stop" else f"⏸️ 대기열 멈춤 · {self.m.pc}\n{why}", level="warn", kind="queue")
 
@@ -525,7 +525,7 @@ class QueueRunner:
     def command(self, action, args):
         if action == "queue_pause":
             self.store.edit(lambda q: q.update(paused=True) or q)
-            return True, "대기열을 일시정지했어요 (지금 렌더 중인 항목은 끝까지 진행)"
+            return True, "대기열을 일시정지했어요 (지금 렌더링 중인 항목은 끝까지 진행)"
         if action == "queue_resume":
             self.store.edit(lambda q: q.update(paused=False, running=True) or q)
             return True, "대기열을 다시 시작했어요"

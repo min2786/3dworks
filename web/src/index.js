@@ -9,8 +9,8 @@ const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart
 const rand = (n = 24) => { const a = new Uint8Array(n); crypto.getRandomValues(a); return hex(a); };
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 const MAX_IMAGE = 1_900_000;
-const ACTIONS = { stop: "렌더 종료", pause: "일시정지", resume: "재개", start: "열린 씬 렌더 시작",
-  continue: "이어서 렌더", rerender: "다시 렌더",
+const ACTIONS = { stop: "렌더링 종료", pause: "일시정지", resume: "재개", start: "열린 씬 렌더링 시작",
+  continue: "이어서 렌더링", rerender: "다시 렌더링",
   queue_pause: "대기열 일시정지", queue_resume: "대기열 다시 시작", queue_move: "대기열 순서 변경" };
 const QUIET = new Set(["queue_move"]);  // 이벤트 기록을 남기지 않는 가벼운 명령
 const CMD_TTL = 120;  // 2분 안에 PC가 받지 않으면 무효
@@ -145,7 +145,7 @@ async function agentApi(req, env, url) {
     } else {
       stmts.push(env.DB.prepare("UPDATE pcs SET last_seen = ? WHERE id = ?").bind(t, pc.id));
     }
-    if (body.queue) {  // 렌더 대기열 요약 (바뀔 때만 옴)
+    if (body.queue) {  // 렌더링 대기열 요약 (바뀔 때만 옴)
       stmts.push(env.DB.prepare("UPDATE pcs SET queue = ?, queue_ts = ? WHERE id = ?")
         .bind(JSON.stringify(body.queue).slice(0, 200000), t, pc.id));
     }
@@ -267,7 +267,7 @@ async function webApi(req, env, url) {
   }
 
   const pjM = p.match(/^\/api\/pcs\/([\w]+)\/jobs$/);
-  if (pjM && m === "GET") {  // 렌더 기록 페이지 (8개씩)
+  if (pjM && m === "GET") {  // 렌더링 기록 페이지 (8개씩)
     const page = Math.max(0, Number(url.searchParams.get("page") || 0));
     const total = (await DB.prepare("SELECT COUNT(*) AS n FROM jobs WHERE pc_id = ?").bind(pjM[1]).first()).n;
     const jobs = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE pc_id = ? ORDER BY started DESC LIMIT 8 OFFSET ?`)
@@ -291,7 +291,7 @@ async function webApi(req, env, url) {
     const b = await req.json().catch(() => ({}));
     if (!ACTIONS[b.action]) return J({ error: "알 수 없는 명령" }, 400);
     const jobId = b.job_id ? String(b.job_id) : null;
-    if (jobId && !jobId.startsWith(`${id}.`)) return J({ error: "잘못된 렌더 ID" }, 400);
+    if (jobId && !jobId.startsWith(`${id}.`)) return J({ error: "잘못된 렌더링 ID" }, 400);
     const t = nowS();
     const dup = QUIET.has(b.action) ? null : await DB.prepare("SELECT id FROM commands WHERE pc_id = ? AND action = ? AND status IN ('pending','sent') AND expires > ?")
       .bind(id, b.action, t).first();
@@ -336,7 +336,7 @@ async function webApi(req, env, url) {
   const jobM = p.match(/^\/api\/jobs\/([\w.\-]+)$/);
   if (jobM && m === "GET") {
     const j = await DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(jobM[1]).first();
-    if (!j) return J({ error: "렌더 기록을 찾을 수 없어요" }, 404);
+    if (!j) return J({ error: "렌더링 기록을 찾을 수 없어요" }, 404);
     const pc = await DB.prepare("SELECT * FROM pcs WHERE id = ?").bind(j.pc_id).first();
     const events = (await DB.prepare("SELECT * FROM events WHERE job_id = ? ORDER BY ts").bind(j.id).all()).results;
     const thumbs = (await DB.prepare("SELECT key, ts FROM images WHERE key LIKE ?").bind(`thumb:${j.id}:%`).all()).results
@@ -396,13 +396,13 @@ async function checkOffline(env) {
     const gone = fmtDur(t - pc.last_seen);
     let body = `마지막 신호: ${gone} 전`;
     if (jobs.length) {
-      body += "\n렌더 중이던 작업:";
+      body += "\n렌더링 중이던 작업:";
       for (const j of jobs) {
         body += `\n- ${String(j.scene || "").split(/[\\/]/).pop() || j.app} (${j.done || 0}/${j.expected ?? "?"} 프레임)`;
       }
       body += "\nPC 전원, 먹통 여부를 확인해 주세요.";
     } else {
-      body += "\n렌더 중인 작업은 없었어요.";
+      body += "\n렌더링 중인 작업은 없었어요.";
     }
     const title = `${jobs.length ? "🚨" : "📴"} PC 연결 끊김 · ${pc.name}`;
     await env.DB.batch([
@@ -410,7 +410,7 @@ async function checkOffline(env) {
       env.DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, ?, 'offline', ?, ?)")
         .bind(pc.id, jobs[0] ? jobs[0].id : null, t, jobs.length ? "error" : "warn", title, body),
     ]);
-    // 렌더 중이 아니었으면 조용히 기록만 (퇴근 후 PC를 끈 경우)
+    // 렌더링 중이 아니었으면 조용히 기록만 (퇴근 후 PC를 끈 경우)
     if (jobs.length) await telegram(env, `${title}\n${body}` + (env.PUBLIC_URL ? `\n🔗 ${env.PUBLIC_URL}/#/pc/${pc.id}` : ""));
   }
 }

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""SID Render Monitor - 렌더 상태 감시 + 알림 에이전트
+"""SID Render Monitor - 렌더링 상태 감시 + 알림 에이전트
 
 3ds Max / After Effects 스크립트가 events 폴더에 남기는 이벤트를 읽고,
-렌더 시작·완료·중단·크래시·멈춤·디스크 부족을 메신저로 알린다.
+렌더링 시작·완료·중단·크래시·멈춤·디스크 부족을 메신저로 알린다.
 
 사용법
   python agent.py                 에이전트 실행
@@ -62,8 +62,8 @@ DEFAULT_APPS = {
     "ae": {"process_names": ["AfterFX.exe", "aerender.exe"], "cpu_idle_check": True,
            "cpu_idle_percent": 3, "cpu_idle_minutes": 15},
 }
-HELP = ("🤖 SID 렌더봇 명령어\n"
-        "/status - 지금 렌더 상황 (진행률, 남은 시간, 최신 프레임)\n"
+HELP = ("🤖 SID 렌더링봇 명령어\n"
+        "/status - 지금 렌더링 상황 (진행률, 남은 시간, 최신 프레임)\n"
         "/help - 이 도움말")
 
 
@@ -165,13 +165,13 @@ class Monitor:
             s = json.loads(p.read_text(encoding="utf-8"))
             self.jobs, self.history = s.get("jobs", {}), s.get("history", [])
             now = time.time()
-            for jid in [k for k, j in self.jobs.items() if j.get("batch")]:  # 대기열 렌더는 대기열이 다시 실행
+            for jid in [k for k, j in self.jobs.items() if j.get("batch")]:  # 대기열 렌더링은 대기열이 다시 실행
                 self.history = (self.history + [dict(self.jobs.pop(jid), status="finished", result="unknown",
                                                      ended=now)])[-20:]
             for j in self.jobs.values():  # 에이전트가 꺼져 있던 시간은 멈춤으로 보지 않음
                 j["last_progress"] = j["last_busy"] = now
             if self.jobs:
-                log.info("진행 중이던 렌더 %d건을 이어서 감시합니다", len(self.jobs))
+                log.info("진행 중이던 렌더링 %d건을 이어서 감시합니다", len(self.jobs))
         except Exception as e:
             log.warning("state.json 읽기 실패: %s", e)
 
@@ -254,16 +254,16 @@ class Monitor:
         })
 
     def latest_output(self, job):
-        """이번 렌더에서 저장된 가장 최근 프레임의 본 이미지 파일."""
+        """이번 렌더링에서 저장된 가장 최근 프레임의 본 이미지 파일."""
         files = mu.frame_files(job["outputs"], job["started"] - 5, min_age=0)
         if files:
             return files[max(files, key=lambda k: -1 if k is None else k)]
         return mu.newest_image(job["outputs"], job["started"] - 5)
 
     def scan_thumbs(self, job, final=False):
-        """출력 폴더의 실제 렌더 파일로 프레임 썸네일을 만든다 (파일 이름의 프레임 번호 기준).
+        """출력 폴더의 실제 렌더링 파일로 프레임 썸네일을 만든다 (파일 이름의 프레임 번호 기준).
 
-        렌더가 끝난 프레임만 처리하고, 한 번에 최대 6장씩 (PC 부담을 줄이려고) 처리한다.
+        렌더링이 끝난 프레임만 처리하고, 한 번에 최대 6장씩 (PC 부담을 줄이려고) 처리한다.
         """
         if not self.cloud.enabled:
             return
@@ -327,7 +327,7 @@ class Monitor:
         if action in ("stop", "pause", "resume"):
             job = self.target_job(c)
             if not job:
-                return False, "진행 중인 렌더가 없어요"
+                return False, "진행 중인 렌더링이 없어요"
             return getattr(self, f"cmd_{action}")(job)
         if action == "start":
             pol = (c.get("args") or {}).get("exists", "")
@@ -335,20 +335,20 @@ class Monitor:
         if action == "continue":
             job = self.target_job(c, active=False)
             if not job:
-                return False, "이어서 렌더할 기록을 찾지 못했어요"
+                return False, "이어서 렌더링할 기록을 찾지 못했어요"
             if job["app"] != "max":
-                return False, "이어서 렌더는 3ds Max 렌더만 가능해요 (AE는 '다시 렌더')"
+                return False, "이어서 렌더링은 3ds Max 렌더링만 가능해요 (AE는 '다시 렌더링')"
             return self.cmd_max_render(c, "continue", job["scene"])
         if action == "rerender":
             job = self.target_job(c, active=False)
             if not job or job["app"] != "ae" or not job.get("aerender"):
-                return False, "다시 렌더할 After Effects 기록을 찾지 못했어요"
+                return False, "다시 렌더링할 After Effects 기록을 찾지 못했어요"
             if any(j["app"] == "ae" for j in self.jobs.values()):
-                return False, "After Effects 렌더가 이미 진행 중이에요"
+                return False, "After Effects 렌더링이 이미 진행 중이에요"
             new_id = "ae_" + time.strftime("%Y%m%d%H%M%S")
             self.on_ae_request({"job": new_id, "project": job["scene"], "aerender": job["aerender"],
                                 "expected": job["expected"], "outputs": job["outputs"], "items": job.get("items", [])})
-            return (True, "백그라운드 렌더를 다시 시작했어요") if new_id in self.jobs else (False, "시작하지 못했어요")
+            return (True, "백그라운드 렌더링을 다시 시작했어요") if new_id in self.jobs else (False, "시작하지 못했어요")
         return False, f"알 수 없는 명령: {action}"
 
     def cmd_stop(self, job):
@@ -359,8 +359,8 @@ class Monitor:
                 winctl.suspend(self.queue.pids(), False)
             job["paused"] = False
             if self.queue.kill_current():
-                return True, "대기열 렌더를 중지했어요. 대기열은 일시정지돼요 (다시 시작하면 다음 항목부터)"
-            return False, "대기열 렌더 프로세스를 찾지 못했어요"
+                return True, "대기열 렌더링을 중지했어요. 대기열은 일시정지돼요 (다시 시작하면 다음 항목부터)"
+            return False, "대기열 렌더링 프로세스를 찾지 못했어요"
         if job.get("managed"):
             import winctl
             if job.get("paused"):
@@ -374,7 +374,7 @@ class Monitor:
             except Exception:
                 if child:
                     child.terminate()
-            return True, "After Effects 백그라운드 렌더를 종료했어요"
+            return True, "After Effects 백그라운드 렌더링을 종료했어요"
         import winctl
         pids = self.max_pids()
         if job.get("paused") and job.get("pause_method") == "suspend":
@@ -382,9 +382,9 @@ class Monitor:
         job["paused"] = False
         ok, msg, seen = winctl.click(pids, "cancel")
         if ok:
-            return True, f"렌더 취소: {msg}"
+            return True, f"렌더링 취소: {msg}"
         if winctl.press_escape(pids):
-            return True, "렌더 창에 ESC(취소)를 보냈어요" + (f" (찾은 버튼: {', '.join(seen)})" if seen else "")
+            return True, "렌더링 창에 ESC(취소)를 보냈어요" + (f" (찾은 버튼: {', '.join(seen)})" if seen else "")
         return False, msg + (f" (찾은 버튼: {', '.join(seen)})" if seen else "")
 
     def cmd_pause(self, job):
@@ -396,7 +396,7 @@ class Monitor:
                 return False, "프로세스를 일시정지하지 못했어요"
             job.update(paused=True, pause_method="suspend")
             self.push(job)
-            return True, "백그라운드 렌더를 일시정지했어요 (메모리는 그대로 유지)"
+            return True, "백그라운드 렌더링을 일시정지했어요 (메모리는 그대로 유지)"
         pids = self.max_pids()
         ok, msg, seen = winctl.click(pids, "pause")
         if ok:  # V-Ray 가 Pause 버튼을 따르는지 10초 뒤 CPU 로 확인
@@ -423,7 +423,7 @@ class Monitor:
                           level="info", job=job, kind="command")
 
     def detect_local_pause(self, job, now):
-        """PC 앞에서 렌더 진행 창의 Pause 를 눌렀는지 확인 (버튼이 Resume 으로 바뀜)."""
+        """PC 앞에서 렌더링 진행 창의 Pause 를 눌렀는지 확인 (버튼이 Resume 으로 바뀜)."""
         try:
             import winctl
             state = winctl.dialog_state(self.max_pids())
@@ -433,7 +433,7 @@ class Monitor:
             job.update(paused=True, pause_method=job.get("pause_method") or "local", warned=None)
             self.push(job)
             if job["pause_method"] == "local":
-                self.cloud.event(job["id"], "info", "pause", f"⏸️ PC에서 렌더를 일시정지했어요 · {self.pc}\n{self.scene(job)}\n"
+                self.cloud.event(job["id"], "info", "pause", f"⏸️ PC에서 렌더링을 일시정지했어요 · {self.pc}\n{self.scene(job)}\n"
                                                              f"일시정지 중에는 멈춤 경고를 보내지 않아요.")
         elif state == "running" and job.get("paused") and job.get("pause_method") in ("local", "button"):
             was_local = job.get("pause_method") == "local"
@@ -441,7 +441,7 @@ class Monitor:
             job["last_progress"] = job["last_busy"] = now
             self.push(job)
             if was_local:
-                self.cloud.event(job["id"], "ok", "resume", f"▶️ PC에서 렌더를 재개했어요 · {self.pc}\n{self.scene(job)}")
+                self.cloud.event(job["id"], "ok", "resume", f"▶️ PC에서 렌더링을 재개했어요 · {self.pc}\n{self.scene(job)}")
 
     def cmd_resume(self, job):
         if not job.get("paused"):
@@ -450,7 +450,7 @@ class Monitor:
         pids = self.queue.pids() if job.get("batch") else [job["pid"]] if job.get("managed") else self.max_pids()
         if job.get("pause_method") == "suspend":
             ok = winctl.suspend(pids, False)
-            msg = "렌더를 재개했어요" if ok else "재개하지 못했어요"
+            msg = "렌더링을 재개했어요" if ok else "재개하지 못했어요"
         else:
             ok, msg, _seen = winctl.click(pids, "resume")
             if not ok:
@@ -463,12 +463,12 @@ class Monitor:
         return ok, msg
 
     def cmd_max_render(self, c, action, scene="", exists=""):
-        """3ds Max 스크립트에 렌더 시작을 요청 (Max 가 한가할 때 2초 안에 처리)."""
+        """3ds Max 스크립트에 렌더링 시작을 요청 (Max 가 한가할 때 2초 안에 처리)."""
         pw = self.procs.get("max")
         if pw is not None and not pw.alive:
             return False, "3ds Max가 꺼져 있어요"
         if any(j["app"] == "max" and not j.get("batch") for j in self.jobs.values()):
-            return False, "3ds Max가 이미 렌더 중이에요"
+            return False, "3ds Max가 이미 렌더링 중이에요"
         d = self.spool / "cmd"
         d.mkdir(exist_ok=True)
         cid = int(c["id"])
@@ -545,18 +545,18 @@ class Monitor:
         else:
             job["frames_spec"] = None
         job["secs_all"] = []
-        if batch:  # 렌더 대기열(3dsmaxbatch): 창이 없고 프로세스는 대기열 엔진이 직접 관리
+        if batch:  # 렌더링 대기열(3dsmaxbatch): 창이 없고 프로세스는 대기열 엔진이 직접 관리
             job.update(batch=True, queue_task=e.get("task"), camera=e.get("camera", ""), start_notified=True)
         self.jobs[job["id"]] = job
         self.dirty = True
         self.push(job)
-        log.info("렌더 시작 감지: %s (%s, %s프레임)", self.scene(job), job["id"], job["expected"])
+        log.info("렌더링 시작 감지: %s (%s, %s프레임)", self.scene(job), job["id"], job["expected"])
 
-    # ------------------------------------------------------------ After Effects (aerender 백그라운드 렌더)
+    # ------------------------------------------------------------ After Effects (aerender 백그라운드 렌더링)
     def on_ae_request(self, e):
         exe, proj = e.get("aerender", ""), e.get("project", "")
         if not os.path.exists(exe) or not os.path.exists(proj):
-            self.send(f"❌ AE 렌더를 시작하지 못했어요 · {self.pc}\n프로젝트: {mu.basename(proj)}\n"
+            self.send(f"❌ AE 렌더링을 시작하지 못했어요 · {self.pc}\n프로젝트: {mu.basename(proj)}\n"
                       f"aerender.exe 또는 프로젝트 파일을 찾을 수 없어요.", level="error", kind="ae_fail")
             return
         self.on_start(dict(e, type="start", app="ae", scene=proj))
@@ -634,7 +634,7 @@ class Monitor:
         self.push(job)
         if job["warned"]:
             job["warned"] = None
-            self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}",
+            self.send(f"▶️ 렌더링 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}",
                       level="ok", job=job, kind="resume")
         self.maybe_progress_msg(job)
 
@@ -652,7 +652,7 @@ class Monitor:
             exp = job["expected"]
             # 프레임 이벤트가 하나도 없으면(단일 이미지 등) 개수로 판단할 수 없어 완료로 본다
             result = "ok" if (exp is None or job["done"] == 0 or job["done"] >= exp) else "partial"
-            if e.get("error"):  # 대기열(백그라운드) 렌더 스크립트가 보낸 오류
+            if e.get("error"):  # 대기열(백그라운드) 렌더링 스크립트가 보낸 오류
                 job["error"] = str(e["error"])[:300]
                 if result != "ok":
                     result = "stopped" if job.get("stop_requested") else "error"
@@ -689,7 +689,7 @@ class Monitor:
         except Exception:
             age = None
         if job.get("batch"):
-            age = None  # 백그라운드 렌더는 PC 앞의 키보드·마우스와 상관없음
+            age = None  # 백그라운드 렌더링은 PC 앞의 키보드·마우스와 상관없음
         if reason == "user" or (age is not None and age <= 20):
             job["stop_by"] = "pc"  # PC 앞에서 Cancel·ESC 를 누른 것으로 판단
             return "stopped"
@@ -707,11 +707,11 @@ class Monitor:
             log.exception("썸네일 처리 오류")
         self.push(job)
         dur = now - job["started"]
-        log.info("렌더 종료: %s → %s (%s)", self.scene(job), result, mu.fmt_dur(dur))
+        log.info("렌더링 종료: %s → %s (%s)", self.scene(job), result, mu.fmt_dur(dur))
         if not notify:
             return
         if result == "ok" and dur < self.alerts["min_render_minutes"] * 60 and not job["start_notified"]:
-            return  # 짧은 테스트 렌더는 조용히 넘어감
+            return  # 짧은 테스트 렌더링은 조용히 넘어감
         image = None
         src = self.latest_output(job)  # 실제 저장된 마지막 프레임 (Max 프레임 버퍼 캡처는 V-Ray 사용 시 틀릴 수 있음)
         if not src and thumb and os.path.exists(thumb):
@@ -746,7 +746,7 @@ class Monitor:
                 if not job["warned"] and job["done"] == 0 and el > a["stall_first_minutes"] * 60:
                     job["warned"] = "stall"
                     self.push(job)
-                    self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
+                    self.send(f"⚠️ 렌더링이 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
                               f"시작 후 {mu.fmt_dur(el)} 동안 완료된 프레임이 없어요.", level="warn", job=job, kind="stall")
 
             if job.get("paused"):  # 원격 일시정지 중에는 멈춤 경고를 하지 않음
@@ -766,7 +766,7 @@ class Monitor:
                     self.progress(job, n, now)
 
             if pw and sampled:
-                if not pw.alive:  # 렌더 중 프로그램이 사라짐 → 크래시
+                if not pw.alive:  # 렌더링 중 프로그램이 사라짐 → 크래시
                     first = self.proc_missing.setdefault(job["id"], now)
                     if now - first >= 8:
                         self.finish(job, "crash", now)
@@ -777,7 +777,7 @@ class Monitor:
                     if job["warned"] == "idle":
                         job["warned"] = None
                         self.push(job)
-                        self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}",
+                        self.send(f"▶️ 렌더링 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}",
                                   level="ok", job=job, kind="resume")
 
             if (not job["warned"] and job["done"] >= 1 and job["expected"] != 1
@@ -788,7 +788,7 @@ class Monitor:
                     job["warned"] = "stall"
                     self.push(job)
                     nxt = self.frame_num(job, job["done"])
-                    self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
+                    self.send(f"⚠️ 렌더링이 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
                               f"프레임 {nxt}에서 {mu.fmt_dur(now - job['last_progress'])} 동안 진행 없음"
                               f" (평소 프레임당 {mu.fmt_dur(avg)})\n진행: {self.frames_str(job)}"
                               + (f"\nV-Ray: {job['stage']['text']} {job['stage']['pct']:.0f}%" if job.get("stage") else ""),
@@ -799,10 +799,10 @@ class Monitor:
                     and now - job["last_busy"] > idle_min * 60):
                 job["warned"] = "idle"
                 self.push(job)
-                self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
+                self.send(f"⚠️ 렌더링이 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
                           f"{APP_LABEL.get(job['app'], job['app'])} CPU 사용률이 {idle_min}분째 "
                           f"{cfg.get('cpu_idle_percent', 5)}% 미만이에요. 오류 창이 떠 있는지 확인해 주세요.\n"
-                          f"프레임 {self.frame_num(job, job['done'])} 렌더 중 · 경과 {mu.fmt_dur(el)}",
+                          f"프레임 {self.frame_num(job, job['done'])} 렌더링 중 · 경과 {mu.fmt_dur(el)}",
                           level="warn", job=job, kind="idle")
 
         if self.jobs and now - self._last_disk >= 60:
@@ -860,7 +860,7 @@ class Monitor:
             if free is not None and free < limit and now - self.disk_alerted.get(root, 0) > 6 * 3600:
                 self.disk_alerted[root] = now
                 self.send(f"💾 디스크 공간 부족 · {self.pc}\n{root} 남은 용량 {free:.1f}GB (기준 {limit}GB)\n"
-                          f"렌더 중: {self.scene(job)}", level="warn", job=job, kind="disk")
+                          f"렌더링 중: {self.scene(job)}", level="warn", job=job, kind="disk")
 
     def maybe_progress_msg(self, job):
         step, exp = self.alerts["progress_every_percent"], job["expected"]
@@ -870,7 +870,7 @@ class Monitor:
         if job["pct_sent"] < mark < 100:
             job["pct_sent"] = mark
             eta = self.eta(job)
-            self.send(f"⏳ 렌더 {mark}% · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)} · "
+            self.send(f"⏳ 렌더링 {mark}% · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)} · "
                       f"경과 {mu.fmt_dur(time.time() - job['started'])}"
                       + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else ""), job=job, mirror=False)
 
@@ -878,7 +878,7 @@ class Monitor:
     def handle_commands(self):
         for n, cmd in self.outbox.poll_commands():
             c = cmd.strip().lower().split("@")[0]
-            if c in ("/status", "status", "상태", "/상태", "렌더"):
+            if c in ("/status", "status", "상태", "/상태", "렌더", "렌더링"):
                 img = None
                 for job in self.jobs.values():
                     src = self.latest_output(job)
@@ -932,16 +932,16 @@ class Monitor:
         else:
             frames = "프레임 수 확인 불가"
         r = f" · {job['renderer']}" if job.get("renderer") else ""
-        msg = f"🎬 렌더 시작 · {self.pc}\n{self.scene(job)}{r}\n{frames}\n출력: {self.out_dir(job)}"
+        msg = f"🎬 렌더링 시작 · {self.pc}\n{self.scene(job)}{r}\n{frames}\n출력: {self.out_dir(job)}"
         if job["app"] == "max" and not job["outputs"]:
-            msg += "\n⚠️ 출력 파일 저장이 꺼져 있어요! 렌더 결과가 파일로 남지 않습니다."
+            msg += "\n⚠️ 출력 파일 저장이 꺼져 있어요! 렌더링 결과가 파일로 남지 않습니다."
         return msg
 
     def msg_end(self, job, result, dur):
         stop_by = {"web": " (웹에서 종료)", "pc": " (PC에서 취소)"}.get(job.get("stop_by"), " (사용자)")
-        head = {"ok": "✅ 렌더 완료", "partial": "⏹️ 렌더 중단됨 (원인 확인 필요)", "stopped": f"⏹️ 렌더 중지됨{stop_by}",
-                "error": "❌ 렌더 오류", "crash": f"💥 {APP_LABEL.get(job['app'], '')}이(가) 렌더 중에 종료됐어요 (크래시 의심)"}
-        lines = [f"{head.get(result, '렌더 종료')} · {self.pc}", self.scene(job)]
+        head = {"ok": "✅ 렌더링 완료", "partial": "⏹️ 렌더링 중단됨 (원인 확인 필요)", "stopped": f"⏹️ 렌더링 중지됨{stop_by}",
+                "error": "❌ 렌더링 오류", "crash": f"💥 {APP_LABEL.get(job['app'], '')}이(가) 렌더링 중에 종료됐어요 (크래시 의심)"}
+        lines = [f"{head.get(result, '렌더링 종료')} · {self.pc}", self.scene(job)]
         if result == "ok":
             exp = job["expected"]
             detail = "단일 이미지" if exp == 1 else (f"{job['done']} 프레임" if job["done"] else "")
@@ -967,9 +967,9 @@ class Monitor:
 
     def msg_status(self):
         now = time.time()
-        lines = [f"📊 {self.pc} 렌더 상황"]
+        lines = [f"📊 {self.pc} 렌더링 상황"]
         if not self.jobs:
-            lines.append("지금 진행 중인 렌더가 없어요.")
+            lines.append("지금 진행 중인 렌더링이 없어요.")
         for job in self.jobs.values():
             eta = self.eta(job)
             lines.append(f"• {self.scene(job)}\n  {self.frames_str(job)} · 경과 {mu.fmt_dur(now - job['started'])}"
@@ -1015,7 +1015,7 @@ def cmd_test(cfg):
         print("활성화된 알림 채널이 없습니다. config.toml 의 [notify] 를 확인하세요.")
         return 1
     pc = cfg.get("general", {}).get("pc_name") or socket.gethostname()
-    ob.send(f"🔔 SID 렌더봇 테스트 · {pc}\n알림이 정상적으로 연결됐어요!", mu.sample_image(DATA / "thumbs"))
+    ob.send(f"🔔 SID 렌더링봇 테스트 · {pc}\n알림이 정상적으로 연결됐어요!", mu.sample_image(DATA / "thumbs"))
     if ob.queue:
         print(f"전송 실패: {ob.last_error}")
         return 1
