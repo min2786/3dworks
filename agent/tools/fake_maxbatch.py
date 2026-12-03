@@ -33,7 +33,6 @@ if script == "SID_QueueScan.ms":
 from PIL import Image
 frames = [int(x) for x in p["frames"].split(",") if x]
 out = p["out"]
-Path(out).parent.mkdir(parents=True, exist_ok=True)
 stem, ext = os.path.splitext(out)
 for i, f in enumerate(frames, 1):
     time.sleep(0.6)

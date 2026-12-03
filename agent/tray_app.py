@@ -3,7 +3,7 @@
 
   (인자 없음)          트레이 아이콘 + 렌더 감시 + 자동 업데이트
   --settings           설정 창
-  --queue              렌더 대기열 창
+  --queue              렌더링 대기열 창
   --install-scripts    3ds Max·AE 스크립트 설치 (--ae-only, --quiet)
   --selftest FILE      빌드 점검용
 """
@@ -344,7 +344,7 @@ class TrayApp:
         # 상태(렌더 진행률)는 메뉴가 아니라 아이콘 위에 마우스를 올리면 나오는 툴팁에 표시한다
         menu = Menu(
             Item("웹 대시보드 열기  (아이콘 더블클릭)", self.open_dashboard, default=True),
-            Item("렌더 대기열…", self.open_queue),
+            Item("렌더링 대기열…", self.open_queue),
             Item("설정…", self.open_settings),
             Item(lambda i: f"지금 업데이트 (v{self.update_info['version']})" if self.update_info else "업데이트",
                  self.update_now, visible=lambda i: bool(self.update_info)),
@@ -380,6 +380,8 @@ def main():
         if sys.platform == "win32":
             import pystray  # noqa: F401
             import winshot  # noqa: F401
+            import windnd  # noqa: F401
+            import queue_gui  # noqa: F401
             mods.append("pystray")
         import Imath, numpy, OpenEXR  # noqa: F401,E401
         mods.append("OpenEXR")

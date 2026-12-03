@@ -4,3 +4,4 @@ psutil>=5.9
 pystray>=0.19; sys_platform == "win32"
 numpy>=1.26
 OpenEXR>=3.2
+windnd>=1.0.7; sys_platform == "win32"

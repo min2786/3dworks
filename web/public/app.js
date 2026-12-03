@@ -81,7 +81,7 @@ function sceneName(j) {
   return comps.length ? `${n} · ${comps[0]}${comps.length > 1 ? ` 외 ${comps.length - 1}` : ""}` : n;
 }
 
-// ------------------------------------------------------------------ 렌더 대기열
+// ------------------------------------------------------------------ 렌더링 대기열
 const Q_STATUS = { waiting: ["대기", ""], rendering: ["렌더 중", "run"], done: ["완료", "ok"], failed: ["실패", "error"],
   skipped: ["건너뜀", "warn"], stopped: ["중지됨", ""] };
 function queueTasks(q) {
@@ -123,10 +123,10 @@ function queueSection(pc) {
       }).join("")}</div>` : `<div class="dim qempty">렌더할 카메라가 체크되지 않았어요</div>`}
     </div>`;
   }).join("");
-  return `<div class="section-title"><h2>렌더 대기열</h2>
+  return `<div class="section-title"><h2>렌더링 대기열</h2>
       <span style="display:flex;gap:8px;align-items:center">${st.text ? `<span class="chip ${st.cls} cut">${esc(st.text)}</span>` : ""}${ctl}</span></div>
     <div class="card cut qcard">${files}
-      <div class="dim qnote">항목 추가·카메라·프레임 편집은 PC의 트레이 아이콘 → '렌더 대기열…'에서 해요.</div></div>`;
+      <div class="dim qnote">항목 추가·카메라·프레임 편집은 PC의 트레이 아이콘 → '렌더링 대기열…'에서 해요.</div></div>`;
 }
 function statusChip(j, pcOnline = true) {
   if (j.status === "active" && !pcOnline) return `<span class="chip error cut">PC 연결 끊김</span>`;

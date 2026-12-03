@@ -70,6 +70,8 @@ fn SIDRN_snapshot = (
 )
 
 fn SIDRN_onPreRender = (
+	-- 저장 폴더가 없으면 만들어 둔다 (없으면 V-Ray·Max 가 저장에 실패함)
+	try (for o in SIDRN_outputs() do makeDir (getFilenamePath o) all:true) catch ()
 	try (
 		SIDRN_jobId = "max_" + (((dotNetClass "System.DateTime").Now).ToString "yyyyMMddHHmmssfff")
 		SIDRN_frames = 0

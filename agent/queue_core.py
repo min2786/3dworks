@@ -23,7 +23,13 @@ EXISTS = {"backup": "백업 후 새로", "skip": "기존 프레임 건너뛰기"
 ON_FAIL = {"skip": "건너뛰고 다음", "retry": "1번 더 시도 후 건너뛰기", "stop": "대기열 멈춤"}
 STATUS = {"waiting": "대기", "rendering": "렌더 중", "done": "완료", "failed": "실패", "skipped": "건너뜀",
           "stopped": "중지됨", "off": "제외"}
-SCAN = {"pending": "점검 대기", "scanning": "점검 중", "done": "점검 완료", "failed": "점검 실패"}
+SCAN = {"pending": "로드 대기", "scanning": "로드 중…", "done": "로드 완료", "failed": "로드 실패"}
+
+
+def fmt_dur(sec):
+    sec = int(sec)
+    h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h}시간 {m}분" if h else f"{m}분 {s}초" if m else f"{s}초"
 
 
 def new_id(prefix):
@@ -86,6 +92,16 @@ class QueueStore:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(q, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, self.path)
+
+    def log(self, level, text):
+        """대기열 기록 (대기열 창의 '로그'에 표시). level: info|ok|warn|error"""
+        def fn(q):
+            q["log"] = (q.get("log", []) + [{"ts": time.time(), "level": level, "text": text}])[-300:]
+            return q
+        try:
+            self.edit(fn)
+        except Exception:
+            pass
 
     def edit(self, fn):
         """잠근 상태에서 읽고 → fn(q) 로 고치고 → 저장. fn 의 반환값을 돌려준다."""
@@ -214,7 +230,7 @@ def in_window(schedule, now=None):
 def check_summary(scan):
     """사전 점검 결과 한 줄 + 경고 목록"""
     if scan and scan.get("status") == "failed":
-        return "❌ 점검 실패: " + (scan.get("error") or "")[:120], [scan.get("error") or "점검 실패"]
+        return "❌ 로드 실패: " + (scan.get("error") or "")[:120], [scan.get("error") or "로드 실패"]
     if not scan or scan.get("status") != "done":
         return SCAN.get((scan or {}).get("status"), ""), []
     warn = list(scan.get("warnings", []))
@@ -223,7 +239,7 @@ def check_summary(scan):
                     + (" …" if len(scan["missing"]) > 3 else ""))
     if not scan.get("cameras"):
         warn.append("카메라가 없어요 (현재 뷰로 렌더)")
-    return ("✅ 문제 없음" if not warn else f"⚠️ {warn[0]}"), warn
+    return ("✅ 로드 완료" if not warn else f"⚠️ {warn[0]}"), warn
 
 
 # ---------------------------------------------------------------- 실행 엔진 (에이전트 안에서 돌아감)
@@ -251,9 +267,11 @@ class QueueRunner:
                     if t.get("status") == "rendering":
                         t.update(status="waiting", message="에이전트가 다시 시작돼 처음부터 렌더해요")
             return q
+        def fix_all(q):
+            q["log_dir"] = str(self.spool_dir())  # 대기열 창에서 3ds Max 로그를 찾을 수 있게
+            return fix(q)
         try:
-            if self.store.path.exists():
-                self.store.edit(fix)
+            self.store.edit(fix_all)
         except Exception:
             log.exception("대기열 복구 실패")
 
@@ -317,11 +335,14 @@ class QueueRunner:
         try:
             self.scan_proc = self.launch("SID_QueueScan.ms", f["path"], str(tf), f"{key}.log")
         except Exception as e:
-            self.store.edit(lambda q: self._set_scan(q, f["id"], {"status": "failed", "error": str(e)}))
+            err = str(e)
+            self.store.edit(lambda q: self._set_scan(q, f["id"], {"status": "failed", "error": err}))
+            self.store.log("error", f"불러오기를 시작하지 못했어요: {err}")
             return
         self.scan_cur = (f["id"], out, now)
         self.store.edit(lambda q: self._set_scan(q, f["id"], {"status": "scanning", "at": now}))
         log.info("대기열 사전 점검 시작: %s", f["path"])
+        self.store.log("info", f"불러오기 시작: {Path(f['path']).name}")
 
     @staticmethod
     def _set_scan(q, fid, scan):
@@ -338,6 +359,7 @@ class QueueRunner:
             tail = logf.read_text(encoding="utf-8", errors="replace")[-300:] if logf.exists() else ""
             self.store.edit(lambda q: self._set_scan(q, fid, {"status": "failed", "at": time.time(),
                                                                "error": "씬을 열지 못했어요" + (f": {tail}" if tail else "")}))
+            self.store.log("error", f"불러오기 실패: 씬을 열지 못했어요\n  3ds Max 로그: {logf}")
             return
         res.update(status="done", at=time.time())
         warns = []
@@ -358,6 +380,11 @@ class QueueRunner:
             return q
         self.store.edit(apply)
         log.info("대기열 사전 점검 완료: %s 카메라 %d개", fid, len(res.get("cameras", [])))
+        q = self.store.load()
+        name = next((Path(f["path"]).name for f in q["files"] if f["id"] == fid), fid)
+        _summary, warns = check_summary(res)
+        self.store.log("warn" if warns else "ok", f"로드 완료: {name} · 카메라 {len(res.get('cameras', []))}개"
+                       + (" · " + " · ".join(warns) if warns else ""))
 
     # ---------------------------------------------------- 렌더
     def step_render(self, now):
@@ -385,6 +412,12 @@ class QueueRunner:
         scene_outs = f["scan"].get("outputs") or []
         out = t.get("output") or ("" if scene_outs and not (len(f["tasks"]) > 1) else auto_output(f["path"], t.get("camera")))
         outputs = [out] if out else scene_outs
+        for o in outputs:  # 저장 폴더가 없으면 새로 만든다
+            try:
+                Path(o).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self.set_task(t["id"], status="failed", ended=now, message=f"저장 폴더를 만들 수 없어요: {e}")
+                return
         policy = t.get("exists") or q["defaults"].get("exists", "backup")
         have = mu.frame_files(outputs, 0, min_age=0)
         if have and policy == "skip":
@@ -410,6 +443,7 @@ class QueueRunner:
         except Exception as e:
             self.set_task(t["id"], status="failed", message=str(e), ended=now)
             self.store.edit(lambda q: q.update(paused=True) or q)
+            self.store.log("error", f"렌더를 시작하지 못했어요: {e}")
             return
         self.cur = (f["id"], t["id"], job, now)
         self.m.on_start({"job": job, "app": "max", "scene": f["path"], "outputs": outputs, "timetype": 4,
@@ -418,6 +452,8 @@ class QueueRunner:
                          "camera": t.get("camera", "")})
         self.set_task(t["id"], status="rendering", job=job, started=now, message="")
         log.info("대기열 렌더 시작: %s [%s] %d프레임", Path(f["path"]).name, t.get("camera"), len(frames))
+        self.store.log("info", f"렌더 시작: {Path(f['path']).name} · {t.get('camera') or '현재 뷰'} · {len(frames)}프레임"
+                               f" → {outputs[0] if outputs else '(씬 설정)'}")
 
     def finish_render(self, now):
         fid, tid, job, started = self.cur
@@ -433,11 +469,14 @@ class QueueRunner:
         _f, t = find_task(q, tid)
         if t is None:
             return
+        label = f"{Path(_f['path']).name} · {t.get('camera') or '현재 뷰'}"
         if result == "ok":
             self.set_task(tid, status="done", ended=now, message="")
+            self.store.log("ok", f"렌더 완료: {label} ({fmt_dur(now - started)})")
             return
         if result == "stopped":
             self.set_task(tid, status="stopped", ended=now, message="원격으로 중지됨")
+            self.store.log("warn", f"렌더 중지: {label} · 대기열 일시정지")
             self.store.edit(lambda q: q.update(paused=True) or q)  # 중지하면 대기열도 멈춤
             return
         why = (hist or {}).get("error") or ("3ds Max 백그라운드 렌더가 비정상 종료됐어요" if result in (None, "crash")
@@ -447,6 +486,7 @@ class QueueRunner:
         if hist and hist.get("expected"):
             why += f" ({hist.get('done', 0)}/{hist['expected']} 프레임까지 진행)"
         pol = q["defaults"].get("on_fail", "skip")
+        self.store.log("error", f"렌더 문제: {label} · {why}\n  3ds Max 로그: {self.spool_dir() / ('render_' + tid + '.log')}")
         if pol == "retry" and not t.get("retried"):
             self.set_task(tid, status="waiting", retried=True, message=f"다시 시도: {why}")
             return
@@ -467,8 +507,10 @@ class QueueRunner:
         done = sum(t.get("status") == "done" for t in tasks)
         bad = [t for t in tasks if t.get("status") in ("failed", "skipped")]
         self.store.edit(lambda q: q.update(running=False) or q)
+        self.store.log("ok" if not bad else "warn", f"대기열 끝: {len(tasks)}건 중 {done}건 완료"
+                       + (f", {len(bad)}건 건너뜀" if bad else ""))
         if tasks:
-            self.m.send(f"🏁 렌더 대기열 완료 · {self.m.pc}\n{len(tasks)}건 중 {done}건 완료"
+            self.m.send(f"🏁 렌더링 대기열 완료 · {self.m.pc}\n{len(tasks)}건 중 {done}건 완료"
                         + (f", {len(bad)}건 건너뜀" if bad else ""), level="ok" if not bad else "warn", kind="queue")
 
     def set_task(self, tid, **kw):
