@@ -274,9 +274,9 @@ class Monitor:
                 if not big:
                     continue
                 self.cloud.image(f"last:{job['id']}", big)
-                small = mu.make_thumbnail(big, DATA / "thumbs", max_side=480)
+                small = mu.make_thumbnail(big, DATA / "thumbs", max_side=480, fmt="webp", target_kb=10)
             else:
-                small = mu.make_thumbnail(src, DATA / "thumbs", max_side=480)
+                small = mu.make_thumbnail(src, DATA / "thumbs", max_side=480, fmt="webp", target_kb=10)
             if small:
                 self.cloud.image(f"thumb:{job['id']}:{num[fr]}", small, delete=True)
                 have.add(num[fr])

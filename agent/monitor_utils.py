@@ -127,13 +127,30 @@ def newest_image(outputs, since):
     return best[1] if best else None
 
 
-def make_thumbnail(src, dest_dir, max_side=1280):
-    """알림에 붙일 작은 JPG 를 만든다. 실패하면 None."""
+def save_small(im, dest, fmt, target_kb):
+    """WebP 는 target_kb 안으로 들어올 때까지 화질을 조금씩 낮춘다."""
+    if fmt == "webp":
+        q = 88
+        while True:
+            im.save(dest, "WEBP", quality=q, method=6)
+            if not target_kb or dest.stat().st_size <= target_kb * 1024 or q <= 45:
+                break
+            q -= 8
+        if target_kb and dest.stat().st_size > target_kb * 1024 * 1.3:  # 그래도 크면 해상도를 조금 줄임
+            im = im.copy()
+            im.thumbnail((int(im.width * 0.8), int(im.height * 0.8)), Image.LANCZOS)
+            im.save(dest, "WEBP", quality=q, method=6)
+    else:
+        im.save(dest, "JPEG", quality=85, optimize=True)
+
+
+def make_thumbnail(src, dest_dir, max_side=1280, fmt="jpeg", target_kb=None):
+    """작은 썸네일(JPEG 또는 WebP)을 만든다. 실패하면 None."""
     src = Path(src)
     ext = src.suffix.lower()
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / f"thumb_{int(time.time() * 1000)}.jpg"
+    dest = dest_dir / f"thumb_{int(time.time() * 1000)}_{id(src) % 1000}.{'webp' if fmt == 'webp' else 'jpg'}"
     if ext in VID_EXT:
         return _video_thumb(src, dest, max_side)
     if Image is None or ext not in THUMB_EXT:
@@ -143,8 +160,8 @@ def make_thumbnail(src, dest_dir, max_side=1280):
             im = open_exr(src, max_side)
             if im is None:
                 return None
-            im.thumbnail((max_side, max_side))
-            im.save(dest, "JPEG", quality=85)
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+            save_small(im, dest, fmt, target_kb)
             return str(dest)
         with Image.open(src) as im:
             im.draft("RGB", (max_side, max_side))  # JPEG 는 작게 디코드
@@ -158,8 +175,8 @@ def make_thumbnail(src, dest_dir, max_side=1280):
                 im = bg
             elif im.mode != "RGB":
                 im = im.convert("RGB")
-            im.thumbnail((max_side, max_side))
-            im.save(dest, "JPEG", quality=85)
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+            save_small(im, dest, fmt, target_kb)
         return str(dest)
     except Exception:
         return None

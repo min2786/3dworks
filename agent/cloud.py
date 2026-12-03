@@ -178,7 +178,9 @@ class Cloud:
                     with open(it["path"], "rb") as f:
                         data = f.read()
                     r = requests.put(f"{self.url}/api/agent/image", params={"key": key}, data=data, timeout=60,
-                                     headers={"authorization": f"Bearer {self.token}", "content-type": "image/jpeg"})
+                                     headers={"authorization": f"Bearer {self.token}",
+                                              "content-type": "image/webp" if it["path"].endswith(".webp")
+                                              else "image/jpeg"})
                     if r.status_code >= 300:
                         raise RuntimeError(f"HTTP {r.status_code} {r.text[:100]}")
                     with self.lock:
