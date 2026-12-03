@@ -1,0 +1,328 @@
+// 3dworks — SID Render Monitor 웹 대시보드 + 에이전트 API (Cloudflare Worker)
+// 시각은 모두 초 단위(유닉스 타임). 이미지는 D1 images 테이블에 저장(R2 활성화 후 이전 예정).
+
+const JSON_HDR = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+const J = (data, status = 200, headers = {}) =>
+  new Response(JSON.stringify(data), { status, headers: { ...JSON_HDR, ...headers } });
+const nowS = () => Math.floor(Date.now() / 1000);
+const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join("");
+const rand = (n = 24) => { const a = new Uint8Array(n); crypto.getRandomValues(a); return hex(a); };
+const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+const MAX_IMAGE = 1_900_000;
+const ONLINE_SEC = 90;
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    try {
+      if (p.startsWith("/api/agent/")) return await agentApi(req, env, url);
+      if (p === "/api/login" && req.method === "POST") return await login(req, env);
+      if (p === "/api/logout") return logout(req, env);
+      if (p.startsWith("/api/") || p.startsWith("/img/")) {
+        if (!(await authed(req, env))) return J({ error: "login" }, 401);
+        if (p.startsWith("/img/")) return await getImage(env, decodeURIComponent(p.slice(5)));
+        return await webApi(req, env, url);
+      }
+      return env.ASSETS.fetch(req);
+    } catch (e) {
+      console.error(e);
+      return J({ error: String(e && e.message || e) }, 500);
+    }
+  },
+  async scheduled(ev, env) {
+    await checkOffline(env);
+    if (new Date(ev.scheduledTime).getUTCMinutes() < 5) await cleanup(env);
+  },
+};
+
+// ------------------------------------------------------------------ 로그인 (관리자 비밀번호 1개)
+function cookie(req, name) {
+  const m = (req.headers.get("cookie") || "").match(new RegExp("(?:^|; )" + name + "=([^;]+)"));
+  return m ? m[1] : null;
+}
+
+async function login(req, env) {
+  if (!env.ADMIN_PASSWORD) return J({ error: "ADMIN_PASSWORD 시크릿이 설정되지 않았어요" }, 500);
+  const { password } = await req.json().catch(() => ({}));
+  const ok = (await sha256(String(password || ""))) === (await sha256(env.ADMIN_PASSWORD));
+  if (!ok) return J({ error: "비밀번호가 맞지 않아요" }, 401);
+  const token = rand(32);
+  const exp = nowS() + 30 * 86400;
+  await env.DB.prepare("INSERT INTO sessions (token, expires) VALUES (?, ?)").bind(token, exp).run();
+  return J({ ok: true }, 200, {
+    "set-cookie": `sid3d=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 86400}`,
+  });
+}
+
+function logout() {
+  return J({ ok: true }, 200, { "set-cookie": "sid3d=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
+}
+
+async function authed(req, env) {
+  const t = cookie(req, "sid3d");
+  if (!t) return false;
+  const row = await env.DB.prepare("SELECT expires FROM sessions WHERE token = ?").bind(t).first();
+  return !!row && row.expires > nowS();
+}
+
+// ------------------------------------------------------------------ 에이전트 API
+async function agentPc(req, env) {
+  const m = (req.headers.get("authorization") || "").match(/^Bearer (.+)$/);
+  if (!m) return null;
+  return env.DB.prepare("SELECT * FROM pcs WHERE token_hash = ?").bind(await sha256(m[1])).first();
+}
+
+async function agentApi(req, env, url) {
+  const p = url.pathname;
+
+  if (p === "/api/agent/pair" && req.method === "POST") {
+    const { code, hostname } = await req.json();
+    const row = await env.DB.prepare("SELECT * FROM pair_codes WHERE code = ? AND pc_id IS NULL AND expires > ?")
+      .bind(String(code || "").trim(), nowS()).first();
+    if (!row) return J({ error: "연결 코드가 틀렸거나 만료됐어요 (10분 유효)" }, 400);
+    const id = "pc" + rand(4);
+    const token = rand(32);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO pcs (id, name, token_hash, created, info) VALUES (?, ?, ?, ?, ?)")
+        .bind(id, row.name || hostname || id, await sha256(token), nowS(), JSON.stringify({ hostname })),
+      env.DB.prepare("UPDATE pair_codes SET pc_id = ? WHERE code = ?").bind(id, row.code),
+    ]);
+    return J({ pc_id: id, token, name: row.name });
+  }
+
+  const pc = await agentPc(req, env);
+  if (!pc) return J({ error: "unauthorized" }, 401);
+
+  if (p === "/api/agent/sync" && req.method === "POST") {
+    const body = await req.json();
+    const t = nowS();
+    const stmts = [];
+    if (pc.offline_alerted) {  // 끊김 알림 뒤 다시 연결됨
+      const msg = `🔌 PC 다시 연결됨 · ${pc.name}\n${fmtDur(t - (pc.last_seen || t))} 동안 신호가 없었어요.`;
+      stmts.push(env.DB.prepare("UPDATE pcs SET offline_alerted = NULL WHERE id = ?").bind(pc.id));
+      stmts.push(env.DB.prepare("INSERT INTO events (pc_id, ts, level, kind, title, body) VALUES (?, ?, 'ok', 'online', ?, ?)")
+        .bind(pc.id, t, `🔌 PC 다시 연결됨 · ${pc.name}`, msg.split("\n").slice(1).join("\n")));
+      await telegram(env, msg + (env.PUBLIC_URL ? `\n🔗 ${env.PUBLIC_URL}/#/pc/${pc.id}` : ""));
+    }
+    if (body.info) {
+      stmts.push(env.DB.prepare("UPDATE pcs SET last_seen = ?, info = ? WHERE id = ?")
+        .bind(t, JSON.stringify(body.info), pc.id));
+    } else {
+      stmts.push(env.DB.prepare("UPDATE pcs SET last_seen = ? WHERE id = ?").bind(t, pc.id));
+    }
+    for (const j of body.jobs || []) stmts.push(upsertJob(env, pc.id, j, t));
+    for (const e of body.events || []) {
+      stmts.push(env.DB.prepare(
+        "INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(pc.id, e.job ? `${pc.id}.${e.job}` : null, e.ts || t, e.level || "info", e.kind || null,
+          e.title || "", e.body || ""));
+    }
+    await env.DB.batch(stmts);
+    return J({ ok: true, name: pc.name });
+  }
+
+  if (p === "/api/agent/image" && req.method === "PUT") {
+    const key = url.searchParams.get("key") || "";
+    let full;
+    if (key === "shot") full = `shot:${pc.id}`;
+    else if (/^(thumb|last):[\w.\-]+(:-?\d+)?$/.test(key)) {
+      const [kind, job, frame] = key.split(":");
+      full = `${kind}:${pc.id}.${job}` + (frame !== undefined ? `:${frame}` : "");
+    } else return J({ error: "bad key" }, 400);
+    const data = await req.arrayBuffer();
+    if (data.byteLength > MAX_IMAGE) return J({ error: "too large" }, 413);
+    const t = nowS();
+    const stmts = [env.DB.prepare(
+      "INSERT INTO images (key, data, mime, ts) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET data = excluded.data, mime = excluded.mime, ts = excluded.ts")
+      .bind(full, data, req.headers.get("content-type") || "image/jpeg", t)];
+    if (key === "shot") stmts.push(env.DB.prepare("UPDATE pcs SET shot_ts = ?, last_seen = ? WHERE id = ?").bind(t, t, pc.id));
+    await env.DB.batch(stmts);
+    return J({ ok: true });
+  }
+
+  return J({ error: "not found" }, 404);
+}
+
+function upsertJob(env, pcId, j, t) {
+  const s = (v) => (v === undefined || v === null ? null : typeof v === "string" ? v : JSON.stringify(v));
+  const cols = ["id", "pc_id", "app", "scene", "renderer", "status", "result", "expected", "done", "frames", "states",
+    "frame_secs", "outputs", "items", "started", "ended", "updated", "warned", "avg", "eta", "stage"];
+  const vals = [`${pcId}.${j.id}`, pcId, j.app, j.scene, j.renderer, j.status, j.result ?? null,
+    j.expected ?? null, j.done ?? 0, s(j.frames), j.states ?? null, s(j.frame_secs), s(j.outputs), s(j.items),
+    j.started ?? null, j.ended ?? null, t, j.warned ?? null, j.avg ?? null, j.eta ?? null, s(j.stage)];
+  const upd = cols.slice(2).map((c) => `${c} = excluded.${c}`).join(", ");
+  return env.DB.prepare(
+    `INSERT INTO jobs (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")}) ON CONFLICT(id) DO UPDATE SET ${upd}`)
+    .bind(...vals);
+}
+
+// ------------------------------------------------------------------ 웹 API
+const parse = (v, d = null) => { try { return v ? JSON.parse(v) : d; } catch { return d; } };
+
+function pcOut(pc) {
+  return {
+    id: pc.id, name: pc.name, created: pc.created, last_seen: pc.last_seen, remote_url: pc.remote_url,
+    shot_ts: pc.shot_ts, info: parse(pc.info, {}), online: !!pc.last_seen && nowS() - pc.last_seen < ONLINE_SEC,
+  };
+}
+
+function jobOut(j, full = false) {
+  const o = {
+    id: j.id, pc_id: j.pc_id, app: j.app, scene: j.scene, renderer: j.renderer, status: j.status, result: j.result,
+    expected: j.expected, done: j.done, started: j.started, ended: j.ended, updated: j.updated, warned: j.warned,
+    avg: j.avg, eta: j.eta, stage: parse(j.stage), outputs: parse(j.outputs, []), items: parse(j.items, []),
+  };
+  if (full) Object.assign(o, { frames: parse(j.frames), states: j.states || "", frame_secs: parse(j.frame_secs, []) });
+  return o;
+}
+
+const SUMMARY_COLS = "id, pc_id, app, scene, renderer, status, result, expected, done, started, ended, updated, warned, avg, eta, stage, outputs, items";
+
+async function webApi(req, env, url) {
+  const p = url.pathname;
+  const m = req.method;
+  const DB = env.DB;
+
+  if (p === "/api/overview" && m === "GET") {
+    const pcs = (await DB.prepare("SELECT * FROM pcs ORDER BY created").all()).results;
+    const active = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE status = 'active' ORDER BY started DESC`).all()).results;
+    const recent = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE status != 'active' ORDER BY ended DESC LIMIT 40`).all()).results;
+    const events = (await DB.prepare("SELECT * FROM events ORDER BY ts DESC LIMIT 30").all()).results;
+    const since = nowS() - 86400;
+    const probs = (await DB.prepare("SELECT pc_id, COUNT(*) AS n FROM events WHERE ts > ? AND level IN ('warn','error') GROUP BY pc_id").bind(since).all()).results;
+    const out = pcs.map((pc) => {
+      const o = pcOut(pc);
+      o.active = active.filter((j) => j.pc_id === pc.id).map((j) => jobOut(j));
+      const last = recent.find((j) => j.pc_id === pc.id);
+      o.last = last ? jobOut(last) : null;
+      o.problems24h = (probs.find((x) => x.pc_id === pc.id) || {}).n || 0;
+      return o;
+    });
+    return J({ now: nowS(), pcs: out, events });
+  }
+
+  if (p === "/api/pcs/pair" && m === "POST") {
+    const { name } = await req.json().catch(() => ({}));
+    let code;
+    for (let i = 0; i < 5; i++) {
+      code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const used = await DB.prepare("SELECT 1 FROM pair_codes WHERE code = ?").bind(code).first();
+      if (!used) break;
+    }
+    const expires = nowS() + 600;
+    await DB.prepare("INSERT OR REPLACE INTO pair_codes (code, name, expires) VALUES (?, ?, ?)")
+      .bind(code, String(name || "").trim() || "새 PC", expires).run();
+    return J({ code, expires });
+  }
+
+  const pcM = p.match(/^\/api\/pcs\/([\w]+)$/);
+  if (pcM) {
+    const id = pcM[1];
+    const pc = await DB.prepare("SELECT * FROM pcs WHERE id = ?").bind(id).first();
+    if (!pc) return J({ error: "PC를 찾을 수 없어요" }, 404);
+    if (m === "GET") {
+      const jobs = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE pc_id = ? ORDER BY started DESC LIMIT 50`).bind(id).all()).results;
+      const events = (await DB.prepare("SELECT * FROM events WHERE pc_id = ? ORDER BY ts DESC LIMIT 100").bind(id).all()).results;
+      return J({ now: nowS(), pc: pcOut(pc), jobs: jobs.map((j) => jobOut(j)), events });
+    }
+    if (m === "PATCH") {
+      const b = await req.json();
+      await DB.prepare("UPDATE pcs SET name = COALESCE(?, name), remote_url = ? WHERE id = ?")
+        .bind(b.name ? String(b.name).trim() : null, b.remote_url ? String(b.remote_url).trim() : null, id).run();
+      return J({ ok: true });
+    }
+    if (m === "DELETE") {
+      await DB.batch([
+        DB.prepare("DELETE FROM images WHERE key = ? OR key LIKE ? OR key LIKE ?").bind(`shot:${id}`, `thumb:${id}.%`, `last:${id}.%`),
+        DB.prepare("DELETE FROM events WHERE pc_id = ?").bind(id),
+        DB.prepare("DELETE FROM jobs WHERE pc_id = ?").bind(id),
+        DB.prepare("DELETE FROM pcs WHERE id = ?").bind(id),
+      ]);
+      return J({ ok: true });
+    }
+  }
+
+  const jobM = p.match(/^\/api\/jobs\/([\w.\-]+)$/);
+  if (jobM && m === "GET") {
+    const j = await DB.prepare("SELECT * FROM jobs WHERE id = ?").bind(jobM[1]).first();
+    if (!j) return J({ error: "렌더 기록을 찾을 수 없어요" }, 404);
+    const pc = await DB.prepare("SELECT * FROM pcs WHERE id = ?").bind(j.pc_id).first();
+    const events = (await DB.prepare("SELECT * FROM events WHERE job_id = ? ORDER BY ts").bind(j.id).all()).results;
+    const thumbs = (await DB.prepare("SELECT key FROM images WHERE key LIKE ?").bind(`thumb:${j.id}:%`).all()).results
+      .map((r) => Number(r.key.split(":").pop()));
+    const last = await DB.prepare("SELECT ts FROM images WHERE key = ?").bind(`last:${j.id}`).first();
+    return J({ now: nowS(), job: jobOut(j, true), pc: pc ? pcOut(pc) : null, events, thumbs, last_ts: last ? last.ts : null });
+  }
+
+  return J({ error: "not found" }, 404);
+}
+
+async function getImage(env, key) {
+  const row = await env.DB.prepare("SELECT data, mime, ts FROM images WHERE key = ?").bind(key).first();
+  if (!row) return new Response("not found", { status: 404 });
+  const cache = key.startsWith("thumb:") ? "private, max-age=86400" : "private, max-age=30";
+  // D1은 BLOB을 숫자 배열로 돌려준다
+  const body = row.data instanceof ArrayBuffer ? row.data : new Uint8Array(row.data);
+  return new Response(body, { headers: { "content-type": row.mime, "cache-control": cache } });
+}
+
+// ------------------------------------------------------------------ PC 연결 끊김 감지 (5분마다)
+// PC가 꺼지거나 먹통이면 에이전트가 알림을 보낼 수 없으니 서버가 대신 보낸다.
+const OFFLINE_AFTER = 180;
+
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  return h ? `${h}시간 ${m}분` : m ? `${m}분` : `${sec}초`;
+}
+
+async function telegram(env, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
+    });
+  } catch (e) { console.error("telegram", e); }
+}
+
+async function checkOffline(env) {
+  const t = nowS();
+  const rows = (await env.DB.prepare(
+    "SELECT * FROM pcs WHERE last_seen IS NOT NULL AND last_seen < ? AND last_seen > ? AND offline_alerted IS NULL")
+    .bind(t - OFFLINE_AFTER, t - 7 * 86400).all()).results;
+  for (const pc of rows) {
+    const jobs = (await env.DB.prepare("SELECT * FROM jobs WHERE pc_id = ? AND status = 'active'").bind(pc.id).all()).results;
+    const gone = fmtDur(t - pc.last_seen);
+    let body = `마지막 신호: ${gone} 전`;
+    if (jobs.length) {
+      body += "\n렌더 중이던 작업:";
+      for (const j of jobs) {
+        body += `\n- ${String(j.scene || "").split(/[\\/]/).pop() || j.app} (${j.done || 0}/${j.expected ?? "?"} 프레임)`;
+      }
+      body += "\nPC 전원, 먹통 여부를 확인해 주세요.";
+    } else {
+      body += "\n렌더 중인 작업은 없었어요.";
+    }
+    const title = `${jobs.length ? "🚨" : "📴"} PC 연결 끊김 · ${pc.name}`;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE pcs SET offline_alerted = ? WHERE id = ?").bind(t, pc.id),
+      env.DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, ?, 'offline', ?, ?)")
+        .bind(pc.id, jobs[0] ? jobs[0].id : null, t, jobs.length ? "error" : "warn", title, body),
+    ]);
+    // 렌더 중이 아니었으면 조용히 기록만 (퇴근 후 PC를 끈 경우)
+    if (jobs.length) await telegram(env, `${title}\n${body}` + (env.PUBLIC_URL ? `\n🔗 ${env.PUBLIC_URL}/#/pc/${pc.id}` : ""));
+  }
+}
+
+// ------------------------------------------------------------------ 정리 (1시간마다)
+async function cleanup(env) {
+  const t = nowS();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(t),
+    env.DB.prepare("DELETE FROM pair_codes WHERE expires < ?").bind(t - 86400),
+    env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(t - 180 * 86400),
+    env.DB.prepare("DELETE FROM images WHERE (key LIKE 'thumb:%' OR key LIKE 'last:%') AND ts < ?").bind(t - 90 * 86400),
+  ]);
+}

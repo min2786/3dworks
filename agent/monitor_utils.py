@@ -274,3 +274,47 @@ def decode_console(b):
         except (UnicodeDecodeError, LookupError):
             pass
     return b.decode("utf-8", "replace")
+
+
+def pickup_list(s, limit=20000):
+    """'1,3,5-12' → [1, 3, 5, 6, ..., 12]"""
+    out = []
+    for part in re.split(r"[,;\s]+", (s or "").strip()):
+        m = re.fullmatch(r"(-?\d+)-(-?\d+)", part)
+        if m:
+            a, b = int(m[1]), int(m[2])
+            step = 1 if b >= a else -1
+            out += list(range(a, b + step, step))
+        elif re.fullmatch(r"-?\d+", part):
+            out.append(int(part))
+        if len(out) >= limit:
+            break
+    return out[:limit]
+
+
+VRAY_STAGES = [
+    ("rendering image", "이미지 렌더링"), ("light cache", "라이트 캐시 계산"), ("irradiance", "이래디언스 맵 계산"),
+    ("prepass", "사전 계산(Prepass)"), ("loading", "씬·텍스처 불러오기"), ("compiling", "지오메트리 준비"),
+    ("denois", "디노이즈"), ("building", "준비 중"),
+]
+_VRAY_PCT = re.compile(r"\]\s*(?:\w+:\s*)?([A-Za-z][^:\]]{2,80}?)\.*:\s*(\d{1,3}(?:\.\d+)?)\s*%")
+
+
+def vray_stage(path, since):
+    """V-Ray 로그 마지막 부분에서 현재 단계와 퍼센트를 찾는다. 없으면 None."""
+    try:
+        st = os.stat(path)
+        if st.st_mtime < since:
+            return None
+        with open(path, "rb") as f:
+            f.seek(max(0, st.st_size - 8192))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        m = _VRAY_PCT.search(line)
+        if m:
+            raw = m[1].strip()
+            name = next((ko for key, ko in VRAY_STAGES if key in raw.lower()), raw)
+            return {"text": name, "pct": min(100.0, float(m[2])), "ts": st.st_mtime}
+    return None

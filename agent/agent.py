@@ -33,6 +33,7 @@ sys.path.insert(0, str(BASE))
 
 import monitor_utils as mu  # noqa: E402
 from notifiers import Outbox, build_notifiers  # noqa: E402
+from cloud import Cloud  # noqa: E402
 
 log = logging.getLogger("sidrm")
 
@@ -96,7 +97,10 @@ class Monitor:
         self.procs = {app: mu.ProcWatch(c.get("process_names", [])) for app, c in self.apps.items()}
         self.jobs, self.history = {}, []
         self.proc_missing, self.disk_alerted, self.children = {}, {}, {}
-        self._last_proc = self._last_disk = self._last_clean = 0.0
+        self._last_proc = self._last_disk = self._last_clean = self._last_stage = 0.0
+        self.cloud = Cloud(cfg, DATA)
+        self._force_shot = False
+        self.vray_log = os.path.expandvars(self.apps.get("max", {}).get("vray_log", "%TEMP%\\vraylog.txt"))
         self.dirty = False
         self.load_state()
 
@@ -147,9 +151,71 @@ class Monitor:
         self.save_state()
         self.cleanup()
 
-    def send(self, text, image=None):
+    def send(self, text, image=None, level="info", job=None, kind=None, mirror=True):
         log.info("알림: %s", text.splitlines()[0])
+        if mirror and self.cloud.enabled:
+            self.cloud.event(job["id"] if job else None, level, kind, text)
+            if level in ("warn", "error"):
+                self._force_shot = True
+        if job and self.cloud.enabled:
+            text += f"\n🔗 {self.cloud.job_url(job['id'])}"
         self.outbox.send(text, image)
+
+    # ------------------------------------------------------------ 웹 대시보드용 스냅샷
+    def frame_num(self, job, idx):
+        spec = job.get("frames_spec")
+        if isinstance(spec, list):
+            return spec[idx] if idx < len(spec) else idx
+        if isinstance(spec, dict):
+            return spec["start"] + idx * spec.get("nth", 1)
+        return idx
+
+    def push(self, job):
+        self.dirty = True  # 경고 상태 등도 state.json 에 저장 (재시작 후 중복 알림 방지)
+        if not self.cloud.enabled:
+            return
+        exp, done = job["expected"], job["done"]
+        n = exp or done
+        states = "D" * min(done, n or 0)
+        if n and len(states) < n:
+            rest = n - len(states)
+            states += ("R" + "Q" * (rest - 1)) if job["status"] == "active" else "Q" * rest
+        avg = self.avg_frame(job)
+        self.cloud.job({
+            "id": job["id"], "app": job["app"], "scene": job["scene"], "renderer": job.get("renderer"),
+            "status": job["status"], "result": job.get("result"), "expected": exp, "done": done,
+            "frames": job.get("frames_spec"), "states": states,
+            "frame_secs": [round(x, 1) for x in job.get("secs_all", [])][:20000],
+            "outputs": job["outputs"], "items": job.get("items"), "started": job["started"],
+            "ended": job.get("ended"), "warned": job["warned"], "avg": round(avg, 1) if avg else None,
+            "eta": self.eta(job), "stage": job.get("stage"),
+        })
+
+    def upload_frame_images(self, job, first, last):
+        """프레임 first..last(1부터 센 순번)의 썸네일을 올린다."""
+        if not self.cloud.enabled:
+            return
+        latest = None
+        for k in range(first, last + 1):
+            p = self.spool / f"thumb_{job['id']}_{k}.jpg"  # 3ds Max 스크립트가 남긴 프레임 썸네일
+            if p.exists():
+                self.cloud.image(f"thumb:{job['id']}:{self.frame_num(job, k - 1)}", p, delete=True)
+                latest = p
+        if latest is None:  # 썸네일이 없으면 출력 폴더의 최신 이미지로
+            src = mu.newest_image(job["outputs"], job["started"] - 5)
+            if src:
+                t = mu.make_thumbnail(src, DATA / "thumbs", max_side=480)
+                if t:
+                    self.cloud.image(f"thumb:{job['id']}:{self.frame_num(job, last - 1)}", t)
+                    latest = Path(t)
+        if latest is not None:
+            dst = DATA / f"last_{job['id']}.jpg"
+            try:
+                import shutil
+                shutil.copyfile(latest, dst)
+                self.cloud.image(f"last:{job['id']}", dst)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------ 이벤트
     def process_spool(self):
@@ -175,7 +241,10 @@ class Monitor:
         elif t == "frame":
             job = self.jobs.get(e.get("job"))
             if job:
+                before = job["done"]
                 self.progress(job, int(e.get("n", 0)), time.time())
+                if job["done"] > before:
+                    self.upload_frame_images(job, before + 1, job["done"])
         elif t == "end":
             self.on_end(e)
         elif t == "ae_request":
@@ -201,8 +270,21 @@ class Monitor:
             "start_notified": False, "warned": None, "pct_sent": 0,
             "seq_tracked": app == "ae" and any("[#" in mu.basename(o) for o in outputs),
         }
+        nth = max(1, int(e.get("nth", 1) or 1))
+        if app == "ae":
+            job["frames_spec"] = {"start": 1, "end": job["expected"], "nth": 1} if job["expected"] else None
+        elif tt == 2:
+            job["frames_spec"] = {"start": int(e.get("astart", 0)), "end": int(e.get("aend", 0)), "nth": nth}
+        elif tt == 3:
+            job["frames_spec"] = {"start": int(e.get("rstart", 0)), "end": int(e.get("rend", 0)), "nth": nth}
+        elif tt == 4:
+            job["frames_spec"] = mu.pickup_list(e.get("pickup", ""))
+        else:
+            job["frames_spec"] = None
+        job["secs_all"] = []
         self.jobs[job["id"]] = job
         self.dirty = True
+        self.push(job)
         log.info("렌더 시작 감지: %s (%s, %s프레임)", self.scene(job), job["id"], job["expected"])
 
     # ------------------------------------------------------------ After Effects (aerender 백그라운드 렌더)
@@ -210,7 +292,7 @@ class Monitor:
         exe, proj = e.get("aerender", ""), e.get("project", "")
         if not os.path.exists(exe) or not os.path.exists(proj):
             self.send(f"❌ AE 렌더를 시작하지 못했어요 · {self.pc}\n프로젝트: {mu.basename(proj)}\n"
-                      f"aerender.exe 또는 프로젝트 파일을 찾을 수 없어요.")
+                      f"aerender.exe 또는 프로젝트 파일을 찾을 수 없어요.", level="error", kind="ae_fail")
             return
         self.on_start(dict(e, type="start", app="ae", scene=proj))
         job = self.jobs[e["job"]]
@@ -224,7 +306,8 @@ class Monitor:
         self.children[job["id"]] = p
         job.update(managed=True, pid=p.pid, log=str(log_path), log_pos=0, comps_done=0, errors=[],
                    seq_tracked=False, start_notified=True)
-        self.send(self.msg_start(job))
+        self.push(job)
+        self.send(self.msg_start(job), level="info", job=job, kind="start")
 
     def poll_ae(self, job, now):
         child = self.children.get(job["id"])
@@ -278,11 +361,14 @@ class Monitor:
                 job["frame_secs"] += [dt / delta] * min(delta - 1, 50)
         else:
             job["frame_secs"] = (job["frame_secs"] + [dt / delta] * min(delta, 50))[-50:]
+        job["secs_all"] = (job.get("secs_all", []) + [dt / delta] * delta)[:20000]
         job["done"], job["last_progress"], job["last_busy"] = n, now, now
         self.dirty = True
+        self.push(job)
         if job["warned"]:
             job["warned"] = None
-            self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}")
+            self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}",
+                      level="ok", job=job, kind="resume")
         self.maybe_progress_msg(job)
 
     def on_end(self, e):
@@ -321,6 +407,7 @@ class Monitor:
         self.proc_missing.pop(job["id"], None)
         self.history = (self.history + [job])[-20:]
         self.dirty = True
+        self.push(job)
         dur = now - job["started"]
         log.info("렌더 종료: %s → %s (%s)", self.scene(job), result, mu.fmt_dur(dur))
         if not notify:
@@ -331,14 +418,17 @@ class Monitor:
         src = thumb if thumb and os.path.exists(thumb) else mu.newest_image(job["outputs"], job["started"] - 5)
         if src:
             image = mu.make_thumbnail(src, DATA / "thumbs")
-        self.send(self.msg_end(job, result, dur), image)
+            if image:
+                self.cloud.image(f"last:{job['id']}", image)
+        level = {"ok": "ok", "partial": "warn", "stopped": "warn"}.get(result, "error")
+        self.send(self.msg_end(job, result, dur), image, level=level, job=job, kind=result)
 
     # ------------------------------------------------------------ 주기 점검
     def tick(self):
         now = time.time()
         a = self.alerts
         sampled = False
-        if self.jobs and now - self._last_proc >= 5:
+        if now - self._last_proc >= 5:
             for pw in self.procs.values():
                 pw.sample()
             self._last_proc, sampled = now, True
@@ -355,13 +445,14 @@ class Monitor:
                     continue
                 if not job["warned"] and job["done"] == 0 and el > a["stall_first_minutes"] * 60:
                     job["warned"] = "stall"
+                    self.push(job)
                     self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
-                              f"시작 후 {mu.fmt_dur(el)} 동안 완료된 프레임이 없어요.")
+                              f"시작 후 {mu.fmt_dur(el)} 동안 완료된 프레임이 없어요.", level="warn", job=job, kind="stall")
 
             if not job["start_notified"] and el >= a["start_notify_after_seconds"]:
                 job["start_notified"] = True
                 self.dirty = True
-                self.send(self.msg_start(job))
+                self.send(self.msg_start(job), level="info", job=job, kind="start")
 
             if job["seq_tracked"] and now - job.get("_scan", 0) >= 10:
                 job["_scan"] = now
@@ -380,7 +471,9 @@ class Monitor:
                     job["last_busy"] = now
                     if job["warned"] == "idle":
                         job["warned"] = None
-                        self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}")
+                        self.push(job)
+                        self.send(f"▶️ 렌더 다시 진행 중 · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)}",
+                                  level="ok", job=job, kind="resume")
 
             if (not job["warned"] and job["done"] >= 1 and job["expected"] != 1
                     and (job["app"] == "max" or job["seq_tracked"] or managed)):
@@ -388,22 +481,47 @@ class Monitor:
                 limit = max(a["stall_minutes_min"] * 60, a["stall_factor"] * avg)
                 if now - job["last_progress"] > limit:
                     job["warned"] = "stall"
+                    self.push(job)
+                    nxt = self.frame_num(job, job["done"])
                     self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
-                              f"마지막 프레임 이후 {mu.fmt_dur(now - job['last_progress'])} 동안 새 프레임 없음"
-                              f" (평소 프레임당 {mu.fmt_dur(avg)})\n진행: {self.frames_str(job)}")
+                              f"프레임 {nxt}에서 {mu.fmt_dur(now - job['last_progress'])} 동안 진행 없음"
+                              f" (평소 프레임당 {mu.fmt_dur(avg)})\n진행: {self.frames_str(job)}"
+                              + (f"\nV-Ray: {job['stage']['text']} {job['stage']['pct']:.0f}%" if job.get("stage") else ""),
+                              level="warn", job=job, kind="stall")
 
             idle_min = cfg.get("cpu_idle_minutes", 10)
             if (not job["warned"] and cfg.get("cpu_idle_check", True) and pw and pw.alive
                     and now - job["last_busy"] > idle_min * 60):
                 job["warned"] = "idle"
+                self.push(job)
                 self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
                           f"{APP_LABEL.get(job['app'], job['app'])} CPU 사용률이 {idle_min}분째 "
                           f"{cfg.get('cpu_idle_percent', 5)}% 미만이에요. 오류 창이 떠 있는지 확인해 주세요.\n"
-                          f"경과: {mu.fmt_dur(el)}")
+                          f"프레임 {self.frame_num(job, job['done'])} 렌더 중 · 경과 {mu.fmt_dur(el)}",
+                          level="warn", job=job, kind="idle")
 
         if self.jobs and now - self._last_disk >= 60:
             self._last_disk = now
             self.check_disk(now)
+
+        if now - self._last_stage >= 5:
+            self._last_stage = now
+            for job in self.jobs.values():
+                if job["app"] == "max":
+                    st = mu.vray_stage(self.vray_log, job["started"])
+                    if st and (st["text"], round(st["pct"])) != (
+                            (job.get("stage") or {}).get("text"), round((job.get("stage") or {}).get("pct", -1))):
+                        job["stage"] = st
+                        self.push(job)
+                elif now - job.get("_last_img", 0) >= 60:  # AE: 출력 폴더의 최신 이미지
+                    job["_last_img"] = now
+                    src = mu.newest_image(job["outputs"], job["started"] - 5)
+                    t = mu.make_thumbnail(src, DATA / "thumbs") if src else None
+                    if t:
+                        self.cloud.image(f"last:{job['id']}", t)
+
+        self.cloud.periodic({app: pw.alive for app, pw in self.procs.items()}, self._force_shot)
+        self._force_shot = False
 
     def check_disk(self, now):
         limit = self.alerts["disk_warn_gb"]
@@ -418,7 +536,7 @@ class Monitor:
             if free is not None and free < limit and now - self.disk_alerted.get(root, 0) > 6 * 3600:
                 self.disk_alerted[root] = now
                 self.send(f"💾 디스크 공간 부족 · {self.pc}\n{root} 남은 용량 {free:.1f}GB (기준 {limit}GB)\n"
-                          f"렌더 중: {self.scene(job)}")
+                          f"렌더 중: {self.scene(job)}", level="warn", job=job, kind="disk")
 
     def maybe_progress_msg(self, job):
         step, exp = self.alerts["progress_every_percent"], job["expected"]
@@ -430,7 +548,7 @@ class Monitor:
             eta = self.eta(job)
             self.send(f"⏳ 렌더 {mark}% · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)} · "
                       f"경과 {mu.fmt_dur(time.time() - job['started'])}"
-                      + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else ""))
+                      + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else ""), job=job, mirror=False)
 
     # ------------------------------------------------------------ 명령
     def handle_commands(self):
@@ -578,6 +696,7 @@ def main():
     ap.add_argument("--test", action="store_true", help="알림 테스트")
     ap.add_argument("--find-chat", action="store_true", help="텔레그램 chat_id 찾기")
     ap.add_argument("--setup-kakao", action="store_true", help="카카오톡 나에게 보내기 연결")
+    ap.add_argument("--pair", metavar="CODE", help="웹 대시보드에서 받은 6자리 연결 코드로 이 PC 연결")
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
@@ -602,6 +721,20 @@ def main():
     if args.setup_kakao:
         from notifiers.kakao_me import setup
         setup(cfg.get("notify", {}).get("kakao_me", {}), DATA)
+        return 0
+    if args.pair:
+        from cloud import pair
+        url = cfg.get("cloud", {}).get("url", "")
+        if not url:
+            print("config.toml 의 [cloud] url 에 웹 대시보드 주소를 먼저 입력하세요.")
+            return 1
+        try:
+            cred = pair(url, args.pair, DATA)
+        except Exception as e:
+            print(f"연결 실패: {e}")
+            return 1
+        print(f"연결 완료! 웹 대시보드에 '{cred.get('name')}' PC로 등록됐어요.")
+        print("에이전트를 다시 시작하면 (PC 재시작 또는 install_autostart.bat) 상태가 웹에 올라가요.")
         return 0
     if args.test:
         return cmd_test(cfg)

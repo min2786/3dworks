@@ -5,7 +5,8 @@
 | 폴더 | 내용 | 단계 |
 |---|---|---|
 | `agent/` | 윈도우 PC 에이전트, 3ds Max·AE 연동 스크립트, SID 출력 패널 | 1-A ✅ |
-| `web/` | Cloudflare Worker `3dworks` 웹 대시보드 (PC 목록, 프레임 그리드, 리포트) | 1-B 예정 |
+| `web/` | Cloudflare Worker `3dworks` 웹 대시보드 (PC 목록, 프레임 그리드, 리포트) | 1-B ✅ |
+| `brand/` | SID 로고, 마크, 디자인 토큰 | |
 
 설치와 사용법은 [agent/README.md](agent/README.md) 를 보세요.
 

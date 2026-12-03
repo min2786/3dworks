@@ -1,0 +1,10 @@
+{
+  "name": "3dworks-web",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init:local": "wrangler d1 execute 3dworks --local --file=schema.sql"
+  },
+  "devDependencies": { "wrangler": "^4" }
+}

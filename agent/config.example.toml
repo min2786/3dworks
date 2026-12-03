@@ -15,8 +15,14 @@ stall_factor = 3.0                # 또는 평균 프레임 시간 x 이 배수 
 stall_first_minutes = 30          # AE 백그라운드 렌더: 첫 프레임이 이 시간 넘게 안 나오면 경고
 disk_warn_gb = 20                 # 출력 드라이브 남은 용량 경고 기준 (GB)
 
+[cloud]
+# 웹 대시보드 주소 (예: https://3dworks.내계정.workers.dev). 비워 두면 텔레그램 알림만 사용
+url = ""
+screenshot_minutes = 5            # 작업 화면 스크린샷 간격(분). 0이면 끔
+
 [apps.max]
 process_names = ["3dsmax.exe"]
+vray_log = "%TEMP%\\vraylog.txt"   # V-Ray 로그 파일 (현재 프레임 진행률 표시용)
 cpu_idle_check = true             # V-Ray GPU 렌더를 주로 쓰면 false 로
 cpu_idle_percent = 5              # 렌더 중 CPU 사용률이 이 값 미만으로
 cpu_idle_minutes = 10             # 이 시간 넘게 이어지면 '멈춤' 경고

@@ -41,13 +41,20 @@
 `install_autostart.bat` 을 더블클릭합니다. 필요한 패키지를 설치하고, 윈도우를 켤 때마다 에이전트가 화면 없이 자동 실행되도록 등록합니다.
 (해제: `uninstall_autostart.bat`)
 
-### 6. 3ds Max 연동
+### 6. 웹 대시보드 연결
+1. 웹 대시보드에 로그인 → **+ PC 추가** → PC 이름 입력 → 6자리 연결 코드가 나옵니다.
+2. `config.toml` 의 `[cloud]` 에 `url = "웹 대시보드 주소"` 를 넣습니다.
+3. `start_agent.bat --pair 123456` (코드는 10분 동안 유효, 1번만 사용 가능)
+4. 에이전트를 다시 시작하면 (PC 재시작 또는 `install_autostart.bat`) 웹에 상태·스크린샷이 올라갑니다.
+   텔레그램 알림에도 해당 렌더의 웹 링크가 붙습니다.
+
+### 7. 3ds Max 연동
 1. 3ds Max 에서 MAXScript Listener(F11)를 열고 `getDir #userStartupScripts` 를 입력해 폴더 위치를 확인합니다.
 2. `max` 폴더의 **`SID_RenderNotify.ms`**, **`SID_Output.ms`** 두 파일을 그 폴더에 복사합니다.
 3. 3ds Max 를 재시작하면 Listener 에 `SID Render Monitor: 렌더 알림 연동 켜짐` 이 표시됩니다.
 4. **SID 출력 버튼 달기:** Customize > Customize User Interface > Toolbars 탭 > Category **SID** > **SID 출력** 을 툴바로 끌어다 놓습니다.
 
-### 7. After Effects 연동
+### 8. After Effects 연동
 1. **편집 > 환경설정 > 스크립팅 및 표현식** 에서 **"스크립트가 파일을 쓰고 네트워크에 액세스하도록 허용"** 을 켭니다.
 2. `ae` 폴더의 **`SID_Render_AE.jsx`** 를
    `C:\Program Files\Adobe\Adobe After Effects (버전)\Support Files\Scripts\ScriptUI Panels\` 에 복사합니다. (관리자 권한 필요)
@@ -96,6 +103,12 @@
 - **Max 에서 연동 메시지가 안 보여요:** 두 .ms 파일이 `getDir #userStartupScripts` 폴더에 있는지 확인하세요.
 - **에이전트가 이미 실행 중이라고 나와요:** 자동 실행된 에이전트가 돌고 있는 것입니다. 정상입니다.
 - 렌더 중에는 윈도우 절전 모드로 들어가지 않도록 에이전트가 막아 줍니다. 다만 **윈도우 업데이트 자동 재시작**은 막지 못하니, 설정 > Windows 업데이트 > 사용 시간을 렌더 시간대까지 넓혀 두세요.
+
+## 웹 대시보드에 올라가는 것
+- 30초마다: CPU·RAM·GPU(NVIDIA)·디스크, 3ds Max/AE 실행 여부
+- 5분마다(화면이 바뀌었을 때): 작업 화면 스크린샷. 문제가 생기면 즉시 한 장 더
+- 렌더 중: 프레임별 진행 상태와 썸네일, V-Ray 로그의 현재 단계·퍼센트, 알림 내용(타임라인)
+- PC 신호가 3분 넘게 끊기면 웹 서버가 직접 텔레그램으로 알립니다 (PC가 꺼졌거나 먹통일 때)
 
 ## 알려진 한계 (1-A)
 - 한 장짜리 스틸 렌더를 중간에 취소하면 "완료"로 표시될 수 있습니다. (프레임 수로 구분할 수 없음)

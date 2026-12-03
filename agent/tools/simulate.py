@@ -33,6 +33,8 @@ def main():
     ap.add_argument("--delay", type=float, default=1.0)
     ap.add_argument("--cancel-at", type=int, default=0)
     ap.add_argument("--hang-at", type=int, default=0)
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--nth", type=int, default=1)
     a = ap.parse_args()
     spool, out = Path(a.spool), Path(a.out)
     spool.mkdir(parents=True, exist_ok=True)
@@ -40,7 +42,7 @@ def main():
     job = time.strftime("max_sim_%Y%m%d%H%M%S")
     write(spool, {"type": "start", "app": "max", "job": job, "scene": str(out.parent / (out.name + ".max")),
                   "renderer": "V_Ray_7 (시뮬레이션)", "outputs": [str(out / (out.name + "_.png"))],
-                  "timetype": 3, "rstart": 0, "rend": a.frames - 1, "nth": 1, "astart": 0, "aend": 100})
+                  "timetype": 3, "rstart": a.start, "rend": a.start + (a.frames - 1) * a.nth, "nth": a.nth, "astart": 0, "aend": 100})
     n = 0
     for i in range(a.frames):
         if a.cancel_at and i == a.cancel_at:
@@ -49,8 +51,10 @@ def main():
             print("멈춤 시뮬레이션: 종료 이벤트 없이 끝냄")
             return
         time.sleep(a.delay)
-        Image.new("RGB", (320, 180), (30 + i * 20 % 200, 90, 160)).save(out / f"{out.name}_{i:04d}.png")
+        img = Image.new("RGB", (640, 360), (40 + (i * 23) % 180, 60 + (i * 11) % 120, 150))
+        img.save(out / f"{out.name}_{i:04d}.png")
         n += 1
+        img.resize((480, 270)).save(spool / f"thumb_{job}_{n}.jpg")  # 3ds Max 스크립트와 같은 썸네일
         write(spool, {"type": "frame", "job": job, "n": n})
         print(f"프레임 {n}/{a.frames}")
     write(spool, {"type": "end", "job": job, "frames": n})

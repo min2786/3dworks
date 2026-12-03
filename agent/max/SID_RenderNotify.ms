@@ -93,9 +93,24 @@ fn SIDRN_onPreRender = (
 	)
 )
 
+fn SIDRN_frameThumb n = (
+	-- 프레임마다 작은 JPG(긴 변 480px)를 남겨 웹 프레임 그리드에 보여 준다 (EXR 출력이어도 보이도록)
+	try (
+		local bm = getLastRenderedImage copy:false
+		if bm == undefined do return undefined
+		local s = amin #(1.0, (480.0 / (amax #(bm.width, bm.height))))
+		local p = SIDRN_spool + "thumb_" + SIDRN_jobId + "_" + (n as string) + ".jpg"
+		local nb = bitmap ((bm.width * s) as integer) ((bm.height * s) as integer) filename:p
+		copy bm nb
+		save nb
+		close nb
+	) catch ()
+)
+
 fn SIDRN_onPostFrame = (
 	if SIDRN_jobId != "" do (
 		SIDRN_frames += 1
+		SIDRN_frameThumb SIDRN_frames
 		SIDRN_write ("{\"type\":\"frame\",\"job\":" + (SIDRN_q SIDRN_jobId) + ",\"n\":" + (SIDRN_frames as string) + "}")
 	)
 )

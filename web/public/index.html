@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3dworks · SID 렌더 모니터</title>
+<link rel="icon" href="/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Saira:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/">
+    <img src="/sid_mark.png" alt="" class="brand-mark">
+    <img src="/sid_wordmark_white.png" alt="SID" class="brand-word">
+    <span class="brand-sep"></span>
+    <span class="brand-title">렌더 모니터</span>
+  </a>
+  <div class="top-right">
+    <span id="synced" class="dim"></span>
+    <button id="logout" class="btn ghost small" hidden>로그아웃</button>
+  </div>
+</header>
+<main id="main"><div class="loading">불러오는 중…</div></main>
+<div id="modal" class="modal" hidden></div>
+<div id="lightbox" class="lightbox" hidden><img alt=""><div class="lb-cap"></div></div>
+<script src="/app.js"></script>
+</body>
+</html>
