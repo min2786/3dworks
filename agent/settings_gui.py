@@ -136,10 +136,10 @@ class SettingsApp:
 
         # 렌더
         f = self.card(body, "렌더 감시")
-        self.v_shot = tk.IntVar(value=int(st.get("screenshot_minutes", 5)))
+        self.v_shot = tk.IntVar(value=int(st.get("render_shot_seconds", 60)))
         self.v_gpu = tk.BooleanVar(value=bool(st.get("gpu_render", False)))
-        self.row(f, 1, "스크린샷 간격", ttk.Spinbox(f, from_=0, to=60, textvariable=self.v_shot, width=6),
-                 ttk.Label(f, text="분 (0 = 끔)", style="Dim.TLabel"))
+        self.row(f, 1, "렌더 창 캡처", ttk.Spinbox(f, from_=0, to=600, increment=15, textvariable=self.v_shot, width=6),
+                 ttk.Label(f, text="초마다 (0 = 끔 · 렌더 중일 때만)", style="Dim.TLabel"))
         tk.Checkbutton(f, text="V-Ray GPU 렌더를 주로 사용 (CPU 멈춤 감지 끄기)", variable=self.v_gpu,
                        **self.toggle_opts()).grid(row=2, column=0, columnspan=3, sticky="w", pady=4)
         self.v_scripts = tk.StringVar(value="3ds Max 시작 스크립트와 After Effects 패널을 설치해요.")
@@ -181,7 +181,7 @@ class SettingsApp:
     def values(self):
         return {**self.st, "pc_name": self.v_name.get().strip(), "cloud_url": self.v_url.get().strip().rstrip("/"),
                 "telegram_token": self.v_token.get().strip(), "telegram_chat": self.v_chat.get().strip(),
-                "screenshot_minutes": max(0, int(self.v_shot.get() or 0)), "gpu_render": bool(self.v_gpu.get()),
+                "render_shot_seconds": max(0, int(self.v_shot.get() or 0)), "gpu_render": bool(self.v_gpu.get()),
                 "update_mode": self.v_mode.get()}
 
     def save(self):

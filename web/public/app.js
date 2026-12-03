@@ -161,7 +161,16 @@ function warnText(w) {
   return w === "idle" ? "CPU 사용이 멈춘 상태예요. 오류 창이 떠 있는지 확인해 주세요."
     : "새 프레임이 한동안 나오지 않고 있어요.";
 }
-const shotLabel = (info) => (info && info.shot_kind === "render" ? "렌더 창" : "화면");
+const shotLabel = () => "렌더 창";
+// 화면은 렌더 중일 때만 렌더 창(프레임 버퍼 + 진행 창)을 보여준다. 대기 중이거나 예전 전체 화면 캡처는 숨김
+function liveShot(pc, job) {  // job: 지금 렌더 중인 작업 (없으면 대기 중)
+  return !!(pc.shot_ts && job && pc.online && (pc.info || {}).shot_kind === "render" && pc.shot_ts >= (job.started || 0) - 5);
+}
+function shotEmpty(pc, rendering) {
+  if (!pc.online) return "오프라인";
+  if (!rendering) return "대기 중 · 렌더링이 시작되면 렌더 창과 진행 창을 보여줘요";
+  return "렌더 창을 찾는 중… (백그라운드 대기열 렌더는 화면이 없어요)";
+}
 function remoteBtn(pc, small = true) {
   return pc.remote_url
     ? `<a class="btn ghost ${small ? "small" : ""}" href="${esc(pc.remote_url)}" target="_blank" rel="noopener">SID Remote ↗</a>`
@@ -346,9 +355,9 @@ async function overview() {
 function pcCard(pc) {
   const info = pc.info || {};
   const j = pc.active[0];
-  const shot = pc.shot_ts
+  const shot = liveShot(pc, j)
     ? `<div class="shot" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt="" loading="lazy">`
-    : `<div class="shot"><div class="empty">스크린샷 없음</div>`;
+    : `<div class="shot"><div class="empty">${shotEmpty(pc, !!j)}</div>`;
   let body;
   if (j) {
     body = `<a href="#/job/${esc(j.id)}" style="display:flex;flex-direction:column;gap:8px">
@@ -369,7 +378,7 @@ function pcCard(pc) {
   return `<div class="pc cut">
     ${shot}
       <span class="badge"><i class="dot ${pc.online ? (j ? "run" : "on") : ""}"></i>${pc.online ? (j ? "렌더 중" : "온라인") : `오프라인 · ${ago(pc.last_seen)}`}</span>
-      ${pc.shot_ts ? `<span class="age">${shotLabel(info)} ${ago(pc.shot_ts)}</span>` : ""}
+      ${liveShot(pc, j) ? `<span class="age">${shotLabel(info)} ${ago(pc.shot_ts)}</span>` : ""}
     </div>
     <div class="pc-body">
       <div class="pc-name"><b>${esc(pc.name)}</b><span style="display:flex;gap:6px">${queueState(pc.queue).left ? `<a class="chip cut" href="#/pc/${pc.id}">대기열 ${queueState(pc.queue).left}건</a>` : ""}${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}${LATEST && info.agent && isNewer(LATEST.v, info.agent) ? versionChip(info) : ""}</span></div>
@@ -458,9 +467,11 @@ async function pcView(id, first) {
   $("#pcRemote").innerHTML = `<div class="controls">${canStart ? cmdBtn("start", "▶ 열린 씬 렌더 시작", pc.id, "", "") : ""}${remoteBtn(pc, false)}</div>`
     + (pc.remote_url ? "" : `<div class="dim" style="font-size:12px;margin-top:6px;text-align:right">SID Remote 주소를 설정에서 입력하면 바로가기가 생겨요</div>`)
     + cmdStatus(d.commands);
-  $("#pcShot").innerHTML = pc.shot_ts
+  const activeJob = d.jobs.find((j) => j.status === "active");
+  const rendering = !!activeJob;
+  $("#pcShot").innerHTML = liveShot(pc, activeJob)
     ? `<div class="shot cut" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt=""><span class="age">${shotLabel(info)} ${stamp(pc.shot_ts)} · ${ago(pc.shot_ts)}</span></div>`
-    : `<div class="shot cut"><div class="empty">스크린샷이 아직 없어요 (에이전트가 5분마다 올려요)</div></div>`;
+    : `<div class="shot cut"><div class="empty">${shotEmpty(pc, rendering)}</div></div>`;
   $("#pcSys").innerHTML = sysCard(info);
   $("#pcActive").innerHTML = d.jobs.filter((j) => j.status === "active").map((j) => `
     <div class="section-title"><h2>지금 렌더 중</h2><a class="btn small" href="#/job/${esc(j.id)}">렌더 상세 →</a></div>

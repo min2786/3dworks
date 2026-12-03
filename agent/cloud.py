@@ -38,7 +38,6 @@ class Cloud:
     def __init__(self, cfg, data_dir):
         c = cfg.get("cloud", {})
         self.data_dir = Path(data_dir)
-        self.shot_minutes = float(c.get("screenshot_minutes", 5))
         self.render_shot_seconds = float(c.get("render_window_seconds", 60))  # 렌더 중 렌더 창 캡처 간격
         self.shot_kind = None
         cred = {}
@@ -125,34 +124,30 @@ class Cloud:
             with self.lock:
                 self.info = info
             self.wake.set()
-        rendering = bool(render_pids) and self.render_shot_seconds > 0
-        interval = self.render_shot_seconds if rendering else self.shot_minutes * 60
-        if (rendering or self.shot_minutes > 0) and (force_shot or now - self._last_shot >= interval):
+        # 화면은 렌더 중일 때만, 렌더 창(프레임 버퍼 + 진행 창)만 찍는다. 대기 중에는 찍지 않음
+        if not render_pids or self.render_shot_seconds <= 0:
+            if self.shot_kind is not None:
+                self.shot_kind = None
+                self._shot_sig = None
+                self._last_info = 0  # 웹에 '렌더 창 없음'을 바로 알림
+            return
+        if force_shot or now - self._last_shot >= self.render_shot_seconds:
             self._last_shot = now
-            self.screenshot(force_shot, render_pids if rendering else None)
+            self.screenshot(force_shot, render_pids)
 
     def screenshot(self, force=False, render_pids=None):
-        """렌더 중이면 렌더 창(프레임 버퍼 + 진행 창)만, 아니면 전체 화면."""
-        if sys.platform != "win32":
+        """렌더 창(프레임 버퍼 + 진행 창)만 캡처. 렌더 창을 못 찾으면 찍지 않는다 (전체 화면은 찍지 않음)."""
+        if sys.platform != "win32" or not render_pids:
             return
-        im, kind = None, "desktop"
-        if render_pids:
-            try:
-                import winshot
-                im = winshot.render_windows_shot(render_pids)
-                if im is not None:
-                    kind = "render"
-            except Exception as e:
-                log.debug("렌더 창 캡처 실패: %s", e)
+        try:
+            import winshot
+            im = winshot.render_windows_shot(render_pids)
+        except Exception as e:
+            log.debug("렌더 창 캡처 실패: %s", e)
+            return
         if im is None:
-            if self.shot_minutes <= 0:
-                return  # 전체 화면 캡처는 꺼 둠
-            try:
-                from PIL import ImageGrab
-                im = ImageGrab.grab(all_screens=True).convert("RGB")
-            except Exception as e:  # 화면 잠금, 원격 세션 끊김 등
-                log.debug("스크린샷 실패: %s", e)
-                return
+            return
+        kind = "render"
         sig = list(im.resize((32, 18)).convert("L").getdata())
         changed = self._shot_sig is None or sum(abs(a - b) for a, b in zip(sig, self._shot_sig)) > 300
         if not changed and not force and kind == self.shot_kind and time.time() - getattr(self, "_shot_sent", 0) < 1800:
@@ -168,7 +163,7 @@ class Cloud:
         im.close()
         del im
         import gc
-        gc.collect()  # 4K 다중 모니터 캡처 직후 메모리를 바로 돌려준다
+        gc.collect()
         self.image("shot", p)
 
     # -------------------------------------------------------- 전송 스레드

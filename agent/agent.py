@@ -103,8 +103,8 @@ def apply_settings(cfg, st):
     c = cfg.setdefault("cloud", {})
     if st.get("cloud_url"):
         c["url"] = st["cloud_url"]
-    if st.get("screenshot_minutes") is not None:
-        c["screenshot_minutes"] = st["screenshot_minutes"]
+    if st.get("render_shot_seconds") is not None:
+        c["render_window_seconds"] = st["render_shot_seconds"]
     n = cfg.setdefault("notify", {})
     enabled = list(n.get("enabled", []))
     if st.get("telegram_token"):
