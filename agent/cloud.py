@@ -54,6 +54,7 @@ class Cloud:
         self.lock = threading.Lock()
         self.jobs, self.events, self.images, self.info = {}, [], {}, None
         self.commands, self.cmd_results = [], []
+        self.queue_snap = None  # 렌더 대기열 요약 (바뀔 때만 보냄)
         self._last_poll = 0.0
         self.wake = threading.Event()
         self.stopped = False
@@ -88,6 +89,13 @@ class Cloud:
             return
         with self.lock:
             self.images[key] = {"path": str(path), "delete": delete, "tries": 0}
+        self.wake.set()
+
+    def queue(self, snap):
+        if not self.enabled:
+            return
+        with self.lock:
+            self.queue_snap = snap
         self.wake.set()
 
     def take_commands(self):
@@ -184,14 +192,14 @@ class Cloud:
                     log.debug("명령 확인 실패: %s", e)
             with self.lock:
                 jobs, events, info = list(self.jobs.values()), list(self.events), self.info
-                results = list(self.cmd_results)
-                self.jobs, self.events, self.info, self.cmd_results = {}, [], None, []
+                results, qsnap = list(self.cmd_results), self.queue_snap
+                self.jobs, self.events, self.info, self.cmd_results, self.queue_snap = {}, [], None, [], None
                 images = dict(self.images)
             ok = True
-            if jobs or events or info or results or not hasattr(self, "_beat") or time.time() - self._beat > 30:
+            if jobs or events or info or results or qsnap or not hasattr(self, "_beat") or time.time() - self._beat > 30:
                 try:
                     self._post("/api/agent/sync", {"info": info, "jobs": jobs, "events": events,
-                                                   "cmd_results": results})
+                                                   "cmd_results": results, "queue": qsnap})
                     self._beat = time.time()
                 except Exception as e:
                     ok = False
@@ -203,6 +211,8 @@ class Cloud:
                         self.cmd_results = results + self.cmd_results
                         if self.info is None:
                             self.info = info
+                        if self.queue_snap is None:
+                            self.queue_snap = qsnap
             for key, it in images.items():
                 try:
                     with open(it["path"], "rb") as f:

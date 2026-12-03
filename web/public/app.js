@@ -77,7 +77,56 @@ function pct(j) { return j.expected ? Math.min(100, Math.floor((j.done || 0) * 1
 function sceneName(j) {
   const n = base(j.scene) || (j.app === "ae" ? "(저장 안 된 프로젝트)" : "(저장 안 된 씬)");
   const comps = (j.items || []).map((i) => i.name);
+  if (j.camera) return `${n} · 📷 ${j.camera}`;
   return comps.length ? `${n} · ${comps[0]}${comps.length > 1 ? ` 외 ${comps.length - 1}` : ""}` : n;
+}
+
+// ------------------------------------------------------------------ 렌더 대기열
+const Q_STATUS = { waiting: ["대기", ""], rendering: ["렌더 중", "run"], done: ["완료", "ok"], failed: ["실패", "error"],
+  skipped: ["건너뜀", "warn"], stopped: ["중지됨", ""] };
+function queueTasks(q) {
+  return (q && q.files || []).flatMap((f) => f.tasks.filter((t) => t.enabled).map((t) => ({ f, t })));
+}
+function queueState(q) {
+  const tasks = queueTasks(q);
+  const left = tasks.filter((x) => x.t.status === "waiting" || x.t.status === "rendering").length;
+  const done = tasks.filter((x) => x.t.status === "done").length;
+  if (!q || !q.running) return { text: tasks.length ? `대기열 ${tasks.length}건 · 시작 전` : "", cls: "", left, done, total: tasks.length };
+  if (q.paused) return { text: `일시정지 · 남은 ${left}건`, cls: "warn", left, done, total: tasks.length };
+  if (!q.in_window) return { text: `예약 대기 · ${(q.schedule || {}).start || ""} 시작`, cls: "", left, done, total: tasks.length };
+  return { text: `진행 중 · ${done}/${tasks.length}건 완료`, cls: "ok", left, done, total: tasks.length };
+}
+function queueSection(pc) {
+  const q = pc.queue;
+  if (!q || !(q.files || []).length) return "";
+  const st = queueState(q);
+  const ctl = !pc.online ? "" : q.running && !q.paused
+    ? `<button class="btn ghost small" data-cmd="queue_pause" data-pc="${esc(pc.id)}">⏸ 대기열 일시정지</button>`
+    : st.left ? `<button class="btn small" data-cmd="queue_resume" data-pc="${esc(pc.id)}">▶ ${q.paused ? "대기열 다시 시작" : "대기열 시작"}</button>` : "";
+  const mv = (f, d, label) => pc.online
+    ? `<button class="btn ghost small icon" title="${d < 0 ? "위로" : "아래로"}" data-cmd="queue_move" data-pc="${esc(pc.id)}" data-args='${JSON.stringify({ file: f.id, dir: d })}'>${label}</button>` : "";
+  const files = q.files.map((f, i) => {
+    const tasks = f.tasks.filter((t) => t.enabled);
+    const bad = f.scan === "failed" ? "error" : f.warnings && f.warnings.length ? "warn" : "";
+    return `<div class="qfile">
+      <div class="qhead"><span class="qnum num">${i + 1}</span>
+        <div class="qname"><b>${esc(f.name)}</b><div class="dim qpath">${esc(f.path)}</div></div>
+        <span class="qmove">${i > 0 ? mv(f, -1, "▲") : ""}${i < q.files.length - 1 ? mv(f, 1, "▼") : ""}</span></div>
+      ${f.check ? `<div class="qcheck ${bad}">${esc(f.check)}${f.warnings && f.warnings.length > 1 ? ` 외 ${f.warnings.length - 1}건` : ""}</div>` : ""}
+      ${tasks.length ? `<div class="qtasks">${tasks.map((t) => {
+        const [lbl, cls] = Q_STATUS[t.status] || [t.status, ""];
+        const link = t.job && t.status !== "waiting" ? `href="#/job/${esc(pc.id)}.${esc(t.job)}"` : "";
+        return `<a class="qtask" ${link}><span class="chip ${cls} cut">${lbl}</span>
+          <span class="qcam">📷 ${esc(t.camera || "현재 뷰")}</span><span class="dim num">${esc(t.frames)}</span>
+          ${t.eta ? `<span class="dim">약 ${fmtDur(t.eta)}</span>` : ""}
+          ${t.message ? `<span class="qmsg dim">${esc(t.message)}</span>` : ""}</a>`;
+      }).join("")}</div>` : `<div class="dim qempty">렌더할 카메라가 체크되지 않았어요</div>`}
+    </div>`;
+  }).join("");
+  return `<div class="section-title"><h2>렌더 대기열</h2>
+      <span style="display:flex;gap:8px;align-items:center">${st.text ? `<span class="chip ${st.cls} cut">${esc(st.text)}</span>` : ""}${ctl}</span></div>
+    <div class="card cut qcard">${files}
+      <div class="dim qnote">항목 추가·카메라·프레임 편집은 PC의 트레이 아이콘 → '렌더 대기열…'에서 해요.</div></div>`;
 }
 function statusChip(j, pcOnline = true) {
   if (j.status === "active" && !pcOnline) return `<span class="chip error cut">PC 연결 끊김</span>`;
@@ -323,7 +372,7 @@ function pcCard(pc) {
       ${pc.shot_ts ? `<span class="age">${shotLabel(info)} ${ago(pc.shot_ts)}</span>` : ""}
     </div>
     <div class="pc-body">
-      <div class="pc-name"><b>${esc(pc.name)}</b><span style="display:flex;gap:6px">${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}${LATEST && info.agent && isNewer(LATEST.v, info.agent) ? versionChip(info) : ""}</span></div>
+      <div class="pc-name"><b>${esc(pc.name)}</b><span style="display:flex;gap:6px">${queueState(pc.queue).left ? `<a class="chip cut" href="#/pc/${pc.id}">대기열 ${queueState(pc.queue).left}건</a>` : ""}${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}${LATEST && info.agent && isNewer(LATEST.v, info.agent) ? versionChip(info) : ""}</span></div>
       ${body}
     </div>
     <div class="pc-foot"><span class="dim">${cpu}${ram}</span>
@@ -374,6 +423,7 @@ async function pcView(id, first) {
         <div id="pcRemote"></div></div>
       <div class="cols"><div id="pcShot"></div><div class="card cut" id="pcSys"></div></div>
       <div id="pcActive"></div>
+      <div id="pcQueue"></div>
       <div class="section-title"><h2>렌더 기록</h2></div><div class="card cut" id="pcJobs"></div>
       <div class="section-title"><h2>이벤트 타임라인</h2></div><div class="card cut" id="pcEvents"></div>
       <div class="section-title"><h2>설정</h2></div>
@@ -419,6 +469,7 @@ async function pcView(id, first) {
       <div class="bar big ${barClass(j)}"><i style="width:${pct(j) ?? 0}%"></i></div>
       <div class="meta">${progressText(j)}</div>
       ${j.warned ? `<div class="alert cut">⚠️ ${warnText(j.warned)}</div>` : ""}</a>`).join("");
+  $("#pcQueue").innerHTML = queueSection(pc);
   $("#pcJobs").innerHTML = jobsTable(pj.jobs) + pager("pc_jobs", pj);
   $("#pcEvents").innerHTML = timeline(pe.events) + pager("pc_ev", pe);
 }

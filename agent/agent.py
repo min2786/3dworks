@@ -40,6 +40,8 @@ sys.path.insert(0, str(BASE))
 import monitor_utils as mu  # noqa: E402
 from notifiers import Outbox, build_notifiers  # noqa: E402
 from cloud import Cloud  # noqa: E402
+from queue_core import QueueRunner  # noqa: E402
+from scripts_installer import resource_dir  # noqa: E402
 
 log = logging.getLogger("sidrm")
 
@@ -152,6 +154,7 @@ class Monitor:
         self.vray_log = os.path.expandvars(self.apps.get("max", {}).get("vray_log", "%TEMP%\\vraylog.txt"))
         self.dirty = False
         self.load_state()
+        self.queue = QueueRunner(self, APP_DIR, resource_dir())
 
     # ------------------------------------------------------------ 상태 저장
     def load_state(self):
@@ -162,6 +165,9 @@ class Monitor:
             s = json.loads(p.read_text(encoding="utf-8"))
             self.jobs, self.history = s.get("jobs", {}), s.get("history", [])
             now = time.time()
+            for jid in [k for k, j in self.jobs.items() if j.get("batch")]:  # 대기열 렌더는 대기열이 다시 실행
+                self.history = (self.history + [dict(self.jobs.pop(jid), status="finished", result="unknown",
+                                                     ended=now)])[-20:]
             for j in self.jobs.values():  # 에이전트가 꺼져 있던 시간은 멈춤으로 보지 않음
                 j["last_progress"] = j["last_busy"] = now
             if self.jobs:
@@ -244,6 +250,7 @@ class Monitor:
             "outputs": job["outputs"], "items": job.get("items"), "started": job["started"],
             "ended": job.get("ended"), "warned": job["warned"], "avg": round(avg, 1) if avg else None,
             "eta": self.eta(job), "stage": job.get("stage"), "paused": bool(job.get("paused")),
+            "batch": bool(job.get("batch")), "camera": job.get("camera"),
         })
 
     def latest_output(self, job):
@@ -315,6 +322,8 @@ class Monitor:
 
     def run_command(self, c):
         action = c.get("action")
+        if action.startswith("queue_"):
+            return self.queue.command(action, c.get("args") or {})
         if action in ("stop", "pause", "resume"):
             job = self.target_job(c)
             if not job:
@@ -344,6 +353,14 @@ class Monitor:
 
     def cmd_stop(self, job):
         job["stop_requested"] = True
+        if job.get("batch"):
+            import winctl
+            if job.get("paused"):
+                winctl.suspend(self.queue.pids(), False)
+            job["paused"] = False
+            if self.queue.kill_current():
+                return True, "대기열 렌더를 중지했어요. 대기열은 일시정지돼요 (다시 시작하면 다음 항목부터)"
+            return False, "대기열 렌더 프로세스를 찾지 못했어요"
         if job.get("managed"):
             import winctl
             if job.get("paused"):
@@ -374,12 +391,12 @@ class Monitor:
         if job.get("paused"):
             return True, "이미 일시정지 상태예요"
         import winctl
-        if job.get("managed"):
-            if not winctl.suspend([job["pid"]], True):
+        if job.get("managed") or job.get("batch"):
+            if not winctl.suspend(self.queue.pids() if job.get("batch") else [job["pid"]], True):
                 return False, "프로세스를 일시정지하지 못했어요"
             job.update(paused=True, pause_method="suspend")
             self.push(job)
-            return True, "After Effects 백그라운드 렌더를 일시정지했어요 (메모리는 그대로 유지)"
+            return True, "백그라운드 렌더를 일시정지했어요 (메모리는 그대로 유지)"
         pids = self.max_pids()
         ok, msg, seen = winctl.click(pids, "pause")
         if ok:  # V-Ray 가 Pause 버튼을 따르는지 10초 뒤 CPU 로 확인
@@ -430,7 +447,7 @@ class Monitor:
         if not job.get("paused"):
             return True, "일시정지 상태가 아니에요"
         import winctl
-        pids = [job["pid"]] if job.get("managed") else self.max_pids()
+        pids = self.queue.pids() if job.get("batch") else [job["pid"]] if job.get("managed") else self.max_pids()
         if job.get("pause_method") == "suspend":
             ok = winctl.suspend(pids, False)
             msg = "렌더를 재개했어요" if ok else "재개하지 못했어요"
@@ -450,7 +467,7 @@ class Monitor:
         pw = self.procs.get("max")
         if pw is not None and not pw.alive:
             return False, "3ds Max가 꺼져 있어요"
-        if any(j["app"] == "max" for j in self.jobs.values()):
+        if any(j["app"] == "max" and not j.get("batch") for j in self.jobs.values()):
             return False, "3ds Max가 이미 렌더 중이에요"
         d = self.spool / "cmd"
         d.mkdir(exist_ok=True)
@@ -499,8 +516,9 @@ class Monitor:
 
     def on_start(self, e):
         app, now = e.get("app", "max"), time.time()
+        batch = bool(e.get("batch"))
         for j in list(self.jobs.values()):
-            if j["app"] == app:  # 종료 이벤트를 못 받은 이전 작업 정리
+            if j["app"] == app and bool(j.get("batch")) == batch:  # 종료 이벤트를 못 받은 이전 작업 정리
                 self.finish(j, "unknown", now, notify=False)
         tt = e.get("timetype")
         frames_desc = (f"{e.get('astart')}~{e.get('aend')}" if tt == 2
@@ -527,6 +545,8 @@ class Monitor:
         else:
             job["frames_spec"] = None
         job["secs_all"] = []
+        if batch:  # 렌더 대기열(3dsmaxbatch): 창이 없고 프로세스는 대기열 엔진이 직접 관리
+            job.update(batch=True, queue_task=e.get("task"), camera=e.get("camera", ""), start_notified=True)
         self.jobs[job["id"]] = job
         self.dirty = True
         self.push(job)
@@ -632,6 +652,10 @@ class Monitor:
             exp = job["expected"]
             # 프레임 이벤트가 하나도 없으면(단일 이미지 등) 개수로 판단할 수 없어 완료로 본다
             result = "ok" if (exp is None or job["done"] == 0 or job["done"] >= exp) else "partial"
+            if e.get("error"):  # 대기열(백그라운드) 렌더 스크립트가 보낸 오류
+                job["error"] = str(e["error"])[:300]
+                if result != "ok":
+                    result = "stopped" if job.get("stop_requested") else "error"
             if result == "partial":
                 result = self.classify_early_end(job)
         else:
@@ -664,6 +688,8 @@ class Monitor:
             age = winctl.user_input_age()
         except Exception:
             age = None
+        if job.get("batch"):
+            age = None  # 백그라운드 렌더는 PC 앞의 키보드·마우스와 상관없음
         if reason == "user" or (age is not None and age <= 20):
             job["stop_by"] = "pc"  # PC 앞에서 Cancel·ESC 를 누른 것으로 판단
             return "stopped"
@@ -709,7 +735,7 @@ class Monitor:
             el = now - job["started"]
             cfg = self.apps.get(job["app"], {})
             managed = job.get("managed", False)
-            pw = None if managed else self.procs.get(job["app"])
+            pw = None if managed or job.get("batch") else self.procs.get(job["app"])
 
             if managed:
                 self.poll_ae(job, now)
@@ -794,7 +820,7 @@ class Monitor:
         if now - self._last_stage >= 5:
             self._last_stage = now
             for job in self.jobs.values():
-                if job["app"] == "max" and job.get("pause_method") != "suspend":
+                if job["app"] == "max" and job.get("pause_method") != "suspend" and not job.get("batch"):
                     self.detect_local_pause(job, now)
                 if job["app"] == "max":
                     st = mu.vray_stage(self.vray_log, job["started"])
@@ -809,7 +835,8 @@ class Monitor:
                     if t:
                         self.cloud.image(f"last:{job['id']}", t)
 
-        max_rendering = any(j["app"] == "max" for j in self.jobs.values())
+        self.queue.step(now)
+        max_rendering = any(j["app"] == "max" and not j.get("batch") for j in self.jobs.values())
         render_pids = list(self.procs["max"].procs) if max_rendering and "max" in self.procs else None
         self.cloud.periodic({app: pw.alive for app, pw in self.procs.items()}, self._force_shot, render_pids)
         for cid, deadline in list(self.pending_cmds.items()):
@@ -870,7 +897,8 @@ class Monitor:
             comps = [i.get("name", "") for i in job.get("items", [])]
             comp = (comps[0] + (f" 외 {len(comps) - 1}개" if len(comps) > 1 else "")) if comps else ""
             return f"{label} · {name or '(저장 안 된 프로젝트)'}" + (f" · {comp}" if comp else "")
-        return f"{label} · {name or '(저장 안 된 씬)'}"
+        cam = f" · 📷 {job['camera']}" if job.get("camera") else ""
+        return f"{label}{' 대기열' if job.get('batch') else ''} · {name or '(저장 안 된 씬)'}{cam}"
 
     def out_dir(self, job):
         d = mu.dirname(job["outputs"][0]) if job["outputs"] else ""

@@ -10,7 +10,9 @@ const rand = (n = 24) => { const a = new Uint8Array(n); crypto.getRandomValues(a
 const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
 const MAX_IMAGE = 1_900_000;
 const ACTIONS = { stop: "렌더 종료", pause: "일시정지", resume: "재개", start: "열린 씬 렌더 시작",
-  continue: "이어서 렌더", rerender: "다시 렌더" };
+  continue: "이어서 렌더", rerender: "다시 렌더",
+  queue_pause: "대기열 일시정지", queue_resume: "대기열 다시 시작", queue_move: "대기열 순서 변경" };
+const QUIET = new Set(["queue_move"]);  // 이벤트 기록을 남기지 않는 가벼운 명령
 const CMD_TTL = 120;  // 2분 안에 PC가 받지 않으면 무효
 const ONLINE_SEC = 90;
 
@@ -126,7 +128,7 @@ async function agentApi(req, env, url) {
       }
       stmts.push(env.DB.prepare("UPDATE commands SET status = ?, result = ?, done_at = ? WHERE id = ?")
         .bind(r.ok ? "done" : "failed", String(r.message || ""), t, cmd.id));
-      stmts.push(env.DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, ?, 'command', ?, ?)")
+      if (!QUIET.has(cmd.action) || !r.ok) stmts.push(env.DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, ?, 'command', ?, ?)")
         .bind(pc.id, cmd.job_id, t, r.ok ? "ok" : "error",
           `${r.ok ? "✅" : "❌"} 원격 ${ACTIONS[cmd.action] || cmd.action} ${r.ok ? "완료" : "실패"}`, String(r.message || "")));
     }
@@ -142,6 +144,10 @@ async function agentApi(req, env, url) {
         .bind(t, JSON.stringify(body.info), pc.id));
     } else {
       stmts.push(env.DB.prepare("UPDATE pcs SET last_seen = ? WHERE id = ?").bind(t, pc.id));
+    }
+    if (body.queue) {  // 렌더 대기열 요약 (바뀔 때만 옴)
+      stmts.push(env.DB.prepare("UPDATE pcs SET queue = ?, queue_ts = ? WHERE id = ?")
+        .bind(JSON.stringify(body.queue).slice(0, 200000), t, pc.id));
     }
     for (const j of body.jobs || []) stmts.push(upsertJob(env, pc.id, j, t));
     for (const e of body.events || []) {
@@ -179,10 +185,10 @@ async function agentApi(req, env, url) {
 function upsertJob(env, pcId, j, t) {
   const s = (v) => (v === undefined || v === null ? null : typeof v === "string" ? v : JSON.stringify(v));
   const cols = ["id", "pc_id", "app", "scene", "renderer", "status", "result", "expected", "done", "frames", "states",
-    "frame_secs", "outputs", "items", "started", "ended", "updated", "warned", "avg", "eta", "stage", "paused"];
+    "frame_secs", "outputs", "items", "started", "ended", "updated", "warned", "avg", "eta", "stage", "paused", "camera"];
   const vals = [`${pcId}.${j.id}`, pcId, j.app, j.scene, j.renderer, j.status, j.result ?? null,
     j.expected ?? null, j.done ?? 0, s(j.frames), j.states ?? null, s(j.frame_secs), s(j.outputs), s(j.items),
-    j.started ?? null, j.ended ?? null, t, j.warned ?? null, j.avg ?? null, j.eta ?? null, s(j.stage), j.paused ? 1 : 0];
+    j.started ?? null, j.ended ?? null, t, j.warned ?? null, j.avg ?? null, j.eta ?? null, s(j.stage), j.paused ? 1 : 0, j.camera || null];
   const upd = cols.slice(2).map((c) => `${c} = excluded.${c}`).join(", ");
   return env.DB.prepare(
     `INSERT INTO jobs (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")}) ON CONFLICT(id) DO UPDATE SET ${upd}`)
@@ -195,7 +201,7 @@ const parse = (v, d = null) => { try { return v ? JSON.parse(v) : d; } catch { r
 function pcOut(pc) {
   return {
     id: pc.id, name: pc.name, created: pc.created, last_seen: pc.last_seen, remote_url: pc.remote_url,
-    shot_ts: pc.shot_ts, info: parse(pc.info, {}), online: !!pc.last_seen && nowS() - pc.last_seen < ONLINE_SEC,
+    shot_ts: pc.shot_ts, info: parse(pc.info, {}), queue: parse(pc.queue), queue_ts: pc.queue_ts, online: !!pc.last_seen && nowS() - pc.last_seen < ONLINE_SEC,
   };
 }
 
@@ -204,13 +210,13 @@ function jobOut(j, full = false) {
     id: j.id, pc_id: j.pc_id, app: j.app, scene: j.scene, renderer: j.renderer, status: j.status, result: j.result,
     expected: j.expected, done: j.done, started: j.started, ended: j.ended, updated: j.updated, warned: j.warned,
     avg: j.avg, eta: j.eta, stage: parse(j.stage), outputs: parse(j.outputs, []), items: parse(j.items, []),
-    paused: !!j.paused,
+    paused: !!j.paused, camera: j.camera || null,
   };
   if (full) Object.assign(o, { frames: parse(j.frames), states: j.states || "", frame_secs: parse(j.frame_secs, []) });
   return o;
 }
 
-const SUMMARY_COLS = "id, pc_id, app, scene, renderer, status, result, expected, done, started, ended, updated, warned, avg, eta, stage, outputs, items, paused";
+const SUMMARY_COLS = "id, pc_id, app, scene, renderer, status, result, expected, done, started, ended, updated, warned, avg, eta, stage, outputs, items, paused, camera";
 
 async function webApi(req, env, url) {
   const p = url.pathname;
@@ -287,13 +293,15 @@ async function webApi(req, env, url) {
     const jobId = b.job_id ? String(b.job_id) : null;
     if (jobId && !jobId.startsWith(`${id}.`)) return J({ error: "잘못된 렌더 ID" }, 400);
     const t = nowS();
-    const dup = await DB.prepare("SELECT id FROM commands WHERE pc_id = ? AND action = ? AND status IN ('pending','sent') AND expires > ?")
+    const dup = QUIET.has(b.action) ? null : await DB.prepare("SELECT id FROM commands WHERE pc_id = ? AND action = ? AND status IN ('pending','sent') AND expires > ?")
       .bind(id, b.action, t).first();
     if (dup) return J({ ok: true, id: dup.id, duplicate: true });
     const r = await DB.prepare("INSERT INTO commands (pc_id, job_id, action, args, created, expires) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(id, jobId, b.action, JSON.stringify(b.args || {}), t, t + CMD_TTL).run();
-    await DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, 'info', 'command', ?, ?)")
-      .bind(id, jobId, t, `🕹️ 원격 ${ACTIONS[b.action]} 요청`, "웹 대시보드에서 요청").run();
+    if (!QUIET.has(b.action)) {
+      await DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, 'info', 'command', ?, ?)")
+        .bind(id, jobId, t, `🕹️ 원격 ${ACTIONS[b.action]} 요청`, "웹 대시보드에서 요청").run();
+    }
     return J({ ok: true, id: r.meta.last_row_id });
   }
 

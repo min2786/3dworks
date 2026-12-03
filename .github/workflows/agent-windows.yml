@@ -37,7 +37,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --windowed --name SIDRenderMonitor --icon assets/sid.ico
           --add-data "max;max" --add-data "ae;ae" --add-data "assets;assets" --add-data "config.example.toml;."
-          --hidden-import pystray._win32 --hidden-import settings_gui --hidden-import winshot --hidden-import winctl
+          --hidden-import pystray._win32 --hidden-import settings_gui --hidden-import queue_gui --hidden-import queue_core --hidden-import winshot --hidden-import winctl
           --hidden-import OpenEXR --hidden-import Imath --hidden-import numpy
           --distpath ../dist --workpath ../build tray_app.py
 

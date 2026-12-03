@@ -3,6 +3,7 @@
 
   (인자 없음)          트레이 아이콘 + 렌더 감시 + 자동 업데이트
   --settings           설정 창
+  --queue              렌더 대기열 창
   --install-scripts    3ds Max·AE 스크립트 설치 (--ae-only, --quiet)
   --selftest FILE      빌드 점검용
 """
@@ -171,6 +172,28 @@ class TrayApp:
     def open_settings(self, *_):
         subprocess.Popen(self_cmd("--settings"))
 
+    def open_queue(self, *_):
+        subprocess.Popen(self_cmd("--queue"))
+
+    def bind_double_click(self):
+        """아이콘 한 번 클릭은 아무 동작 없이, 두 번 클릭하면 웹 대시보드를 연다 (Windows)."""
+        if sys.platform != "win32":
+            return
+        try:
+            from pystray._util import win32
+            orig = self.icon._on_notify
+
+            def on_notify(wparam, lparam):
+                if lparam == 0x0202:  # WM_LBUTTONUP: 한 번 클릭 → 무시
+                    return 0
+                if lparam == 0x0203:  # WM_LBUTTONDBLCLK
+                    threading.Thread(target=self.open_dashboard, daemon=True).start()
+                    return 0
+                return orig(wparam, lparam)
+            self.icon._message_handlers[win32.WM_NOTIFY] = on_notify
+        except Exception:
+            log.exception("트레이 더블클릭 설정 실패")
+
     def open_logs(self, *_):
         os.startfile(str(agent.DATA)) if sys.platform == "win32" else None
 
@@ -307,7 +330,8 @@ class TrayApp:
         from pystray import Menu, MenuItem as Item
         # 상태(렌더 진행률)는 메뉴가 아니라 아이콘 위에 마우스를 올리면 나오는 툴팁에 표시한다
         menu = Menu(
-            Item("웹 대시보드 열기", self.open_dashboard, default=True),  # 아이콘 한 번 클릭
+            Item("웹 대시보드 열기  (아이콘 더블클릭)", self.open_dashboard, default=True),
+            Item("렌더 대기열…", self.open_queue),
             Item("설정…", self.open_settings),
             Item(lambda i: f"지금 업데이트 (v{self.update_info['version']})" if self.update_info else "업데이트",
                  self.update_now, visible=lambda i: bool(self.update_info)),
@@ -318,6 +342,7 @@ class TrayApp:
             Item("종료", self.quit),
         )
         self.icon = pystray.Icon("SIDRenderMonitor", self.image("idle"), f"SID 렌더 모니터 v{VERSION}", menu)
+        self.bind_double_click()
         self.start_monitor()
         threading.Thread(target=self.loop, daemon=True).start()
         self.icon.run()
@@ -327,6 +352,7 @@ class TrayApp:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--settings", action="store_true")
+    ap.add_argument("--queue", action="store_true")
     ap.add_argument("--install-scripts", action="store_true")
     ap.add_argument("--ae-only", action="store_true")
     ap.add_argument("--quiet", action="store_true")
@@ -346,6 +372,7 @@ def main():
         mods.append("OpenEXR")
         res = scripts_installer.resource_dir()
         ok = all((res / p).exists() for p in ("max/SID_RenderNotify.ms", "max/SID_Output.ms",
+                                              "max/SID_QueueScan.ms", "max/SID_QueueRender.ms",
                                               "ae/SID_Render_AE.jsx", "assets/tray.png"))
         Path(args.selftest).write_text(f"{'OK' if ok else 'MISSING_RESOURCES'} v{VERSION} {' '.join(mods)}\n",
                                        encoding="utf-8")
@@ -359,6 +386,11 @@ def main():
             st = agent.read_settings()
             st["ae_scripts_pending"] = True
             agent.write_settings(st)
+        return 0
+
+    if args.queue:
+        import queue_gui
+        queue_gui.main()
         return 0
 
     if args.settings:

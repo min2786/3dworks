@@ -8,7 +8,9 @@ CREATE TABLE IF NOT EXISTS pcs (
   info TEXT,               -- JSON: cpu, ram, disks, apps, vray, agent 버전
   remote_url TEXT,         -- SID Remote 접속 주소
   shot_ts INTEGER,         -- 마지막 스크린샷 시각
-  offline_alerted INTEGER  -- 연결 끊김 알림을 보낸 시각
+  offline_alerted INTEGER, -- 연결 끊김 알림을 보낸 시각
+  queue TEXT,              -- JSON: 렌더 대기열 요약
+  queue_ts INTEGER
 );
 CREATE TABLE IF NOT EXISTS pair_codes (
   code TEXT PRIMARY KEY,
@@ -30,8 +32,12 @@ CREATE TABLE IF NOT EXISTS jobs (
   started INTEGER, ended INTEGER, updated INTEGER,
   warned TEXT, avg REAL, eta REAL,
   stage TEXT,              -- JSON: V-Ray 단계/퍼센트
-  paused INTEGER           -- 원격 일시정지 중이면 1
+  paused INTEGER,          -- 원격 일시정지 중이면 1
+  camera TEXT              -- 렌더 대기열 작업의 카메라
 );
+-- 기존 DB 업그레이드 (v1.5.0):
+--   ALTER TABLE pcs ADD COLUMN queue TEXT; ALTER TABLE pcs ADD COLUMN queue_ts INTEGER;
+--   ALTER TABLE jobs ADD COLUMN camera TEXT;
 CREATE INDEX IF NOT EXISTS jobs_pc ON jobs(pc_id, started DESC);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

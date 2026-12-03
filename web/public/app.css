@@ -220,6 +220,28 @@ table.list tr.link:hover td { background: var(--surface-2); }
 .login .logo img:first-child { height: 40px; } .login .logo img:last-child { height: 22px; }
 .err { color: var(--error); font-size: 13px; min-height: 20px; }
 
+/* 렌더 대기열 */
+.qcard { display: flex; flex-direction: column; gap: 0; padding-top: 6px; padding-bottom: 12px; }
+.qfile { padding: 12px 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.qhead { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.qnum { width: 26px; height: 26px; flex: none; display: grid; place-items: center; background: var(--surface-2);
+  color: var(--sid-yellow); font-weight: 700; font-size: 13px; }
+.qname { flex: 1; min-width: 0; }
+.qpath { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qmove { display: flex; gap: 4px; flex: none; }
+.btn.icon { padding: 4px 9px; min-width: 32px; }
+.qcheck { margin: 8px 0 0 38px; font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
+.qcheck.warn { color: var(--warn); }
+.qcheck.error { color: var(--error); }
+.qtasks { margin: 8px 0 0 38px; display: flex; flex-direction: column; gap: 6px; }
+.qtask { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; min-width: 0; }
+.qtask[href]:hover .qcam { color: var(--sid-lime); }
+.qcam { font-weight: 600; }
+.qmsg { flex-basis: 100%; font-size: 12px; overflow-wrap: anywhere; }
+.qempty { margin: 8px 0 0 38px; font-size: 12px; }
+.qnote { font-size: 12px; padding-top: 12px; }
+a.chip { text-decoration: none; }
+
 @media (max-width: 980px) {
   .hero, .cols, .cols.even { grid-template-columns: 1fr; }
   .pcs { grid-template-columns: 1fr; }
@@ -235,6 +257,8 @@ table.list tr.link:hover td { background: var(--surface-2); }
 
 /* ---------------------------------------------------------------- 모바일 */
 @media (max-width: 640px) {
+  .qtasks, .qcheck, .qempty { margin-left: 0; }
+
   html, body { font-size: 14px; }
   main { padding: 14px 14px calc(28px + env(safe-area-inset-bottom)); }
   .top { padding: calc(8px + env(safe-area-inset-top)) 14px 8px; }
