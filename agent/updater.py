@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """자동 업데이트: GitHub 릴리스(agent-v*)에서 새 설치 파일을 찾아 내려받고 설치한다."""
 import hashlib
+import time
+import os
 import logging
 import re
 import subprocess
@@ -52,13 +54,41 @@ def short_notes(info, lines=5):
     return "\n".join(f"- {ln}" for ln in out[:lines])
 
 
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cleanup(dest_dir, keep):
+    """이전에 받아 둔 설치 파일 정리 (실행 중이거나 잠긴 파일은 그냥 둔다)."""
+    for p in Path(dest_dir).glob("SIDRenderMonitor-Setup-*"):
+        if p.name != keep.name:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 def download(info, dest_dir, progress=None):
     """progress(받은 바이트, 전체 바이트) 를 주기적으로 호출한다."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"SIDRenderMonitor-Setup-{info['version']}.exe"
+    expected = None
+    if info.get("sha_url"):
+        expected = requests.get(info["sha_url"], timeout=20).text.split()[0].strip().lower()
+    # 이미 받아 둔 같은 파일이 있으면 다시 받지 않는다 (자동 업데이트가 먼저 받은 경우 등)
+    if dest.exists() and expected:
+        try:
+            if _sha256(dest) == expected:
+                return dest
+        except OSError:
+            pass
     h = hashlib.sha256()
-    tmp = dest.with_suffix(".part")
+    tmp = dest_dir / f"SIDRenderMonitor-Setup-{info['version']}-{os.getpid()}-{int(time.time())}.part"
     with requests.get(info["url"], stream=True, timeout=60) as r:
         r.raise_for_status()
         total = int(r.headers.get("content-length") or info.get("size") or 0)
@@ -73,13 +103,25 @@ def download(info, dest_dir, progress=None):
     if info.get("size") and tmp.stat().st_size != info["size"]:
         tmp.unlink(missing_ok=True)
         raise RuntimeError("내려받은 파일 크기가 맞지 않아요")
-    if info.get("sha_url"):
-        expected = requests.get(info["sha_url"], timeout=20).text.split()[0].strip().lower()
-        if expected != h.hexdigest():
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError("내려받은 파일의 해시가 맞지 않아요 (손상 또는 변조)")
-    tmp.replace(dest)
-    return dest
+    if expected and expected != h.hexdigest():
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("내려받은 파일의 해시가 맞지 않아요 (손상 또는 변조)")
+    # 백신 검사나 이미 실행 중인 설치 파일 때문에 이름 바꾸기가 잠깐 막힐 수 있다 → 잠시 재시도 후 다른 이름으로
+    for _ in range(10):
+        try:
+            tmp.replace(dest)
+            _cleanup(dest_dir, dest)
+            return dest
+        except PermissionError:
+            time.sleep(0.5)
+    alt = dest_dir / f"SIDRenderMonitor-Setup-{info['version']}-{int(time.time())}.exe"
+    for _ in range(10):
+        try:
+            tmp.replace(alt)
+            return alt
+        except PermissionError:
+            time.sleep(0.5)
+    raise RuntimeError("설치 파일을 준비하지 못했어요. 이미 업데이트가 진행 중일 수 있어요. 잠시 뒤 다시 시도해 주세요.")
 
 
 def run_installer(path):
