@@ -17,7 +17,7 @@ disk_warn_gb = 20                 # 출력 드라이브 남은 용량 경고 기
 
 [cloud]
 # 웹 대시보드 주소 (예: https://3dworks.내계정.workers.dev). 비워 두면 텔레그램 알림만 사용
-url = ""
+url = "https://3dworks.min-d85.workers.dev"
 screenshot_minutes = 5            # 작업 화면 스크린샷 간격(분). 0이면 끔
 
 [apps.max]

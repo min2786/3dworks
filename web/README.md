@@ -18,7 +18,7 @@ Cloudflare 대시보드 → Workers & Pages → **3dworks** → Settings → **B
 | `ADMIN_PASSWORD` | Secret | 대시보드 로그인 비밀번호 |
 | `TELEGRAM_BOT_TOKEN` | Secret | 에이전트와 같은 봇 토큰 (PC 연결 끊김 알림용) |
 | `TELEGRAM_CHAT_ID` | Secret | 에이전트와 같은 chat_id |
-| `PUBLIC_URL` | Text | 대시보드 주소 (예: `https://3dworks.내계정.workers.dev`) |
+| `PUBLIC_URL` | Text | 대시보드 주소 (예: `https://3dworks.min-d85.workers.dev`) |
 
 ## 로컬 개발
 ```
