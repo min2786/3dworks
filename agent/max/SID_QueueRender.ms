@@ -2,13 +2,14 @@
 -- 작업 파일(job/camera/frames/out/spool)을 읽어 지정한 카메라·프레임을 렌더하고 진행 이벤트를 남긴다.
 -- 실행: 3dsmaxbatch.exe SID_QueueRender.ms -sceneFile <씬> -mxsString task:<작업 파일 경로>
 
-try (callbacks.removeScripts id:#SIDRenderMonitor) catch ()  -- 시작 스크립트의 알림 연동은 끔
-callbacks.removeScripts id:#SIDQueue
+-- 주의: 3ds Max 시작 폴더(startup)에 넣지 마세요. task 인자가 없으면 아무것도 하지 않아요.
 
 global SIDQ_spool = ""
 global SIDQ_job = ""
 global SIDQ_done = 0
 global SIDQ_seq = 0
+
+fn SIDQ_taskArg = (try (maxOps.mxsCmdLineArgs[#task]) catch (undefined))
 
 fn SIDQ_esc s = (
 	s = s as string
@@ -71,7 +72,7 @@ fn SIDQ_runs list = (
 )
 
 fn SIDQ_render = (
-	local p = SIDQ_params maxOps.mxsCmdLineArgs[#task]
+	local p = SIDQ_params (SIDQ_taskArg())
 	SIDQ_spool = p["spool"]
 	SIDQ_job = p["job"]
 	local frames = for s in (filterString p["frames"] ",") collect (s as integer)
@@ -116,7 +117,14 @@ fn SIDQ_render = (
 )
 
 global SIDQ_err = ""
-try (SIDQ_render()) catch (SIDQ_err = getCurrentException(); format "SID 대기열 렌더 실패: %\n" SIDQ_err)
-if SIDQ_spool != "" do
-	SIDQ_write ("{\"type\":\"end\",\"app\":\"max\",\"job\":" + (SIDQ_esc SIDQ_job) + ",\"frames\":" + (SIDQ_done as string)
-		+ ",\"error\":" + (SIDQ_esc SIDQ_err) + "}")
+if SIDQ_taskArg() != undefined do (
+	try (callbacks.removeScripts id:#SIDRenderMonitor) catch ()  -- 시작 스크립트의 알림 연동은 끔
+	callbacks.removeScripts id:#SIDQueue
+	try (SIDQ_render()) catch (SIDQ_err = getCurrentException(); format "SID 대기열 렌더 실패: %\n" SIDQ_err)
+	if SIDQ_spool != "" do (
+		local msg = "{\"type\":\"end\",\"app\":\"max\",\"job\":" + (SIDQ_esc SIDQ_job)
+		msg += ",\"frames\":" + (SIDQ_done as string)
+		msg += ",\"error\":" + (SIDQ_esc SIDQ_err) + "}"
+		SIDQ_write msg
+	)
+)

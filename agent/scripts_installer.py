@@ -35,6 +35,12 @@ def ae_panel_dirs():
     return out
 
 
+# 3ds Max 시작 시 자동 실행할 스크립트
+MAX_STARTUP = ("SID_RenderNotify.ms", "SID_Output.ms")
+# 백그라운드 렌더(3dsmaxbatch)에서만 쓰는 스크립트 → 이전 버전이 시작 폴더에 복사했으면 지운다
+MAX_NOT_STARTUP = ("SID_QueueScan.ms", "SID_QueueRender.ms")
+
+
 def install(max_=True, ae=True):
     """결과: (줄 목록, AE 관리자 권한 필요 여부)"""
     res = resource_dir()
@@ -46,8 +52,10 @@ def install(max_=True, ae=True):
         for ver, d in dirs:
             try:
                 d.mkdir(parents=True, exist_ok=True)
-                for f in (res / "max").glob("*.ms"):
-                    shutil.copy2(f, d / f.name)
+                for name in MAX_STARTUP:
+                    shutil.copy2(res / "max" / name, d / name)
+                for name in MAX_NOT_STARTUP:  # 대기열 스크립트는 3dsmaxbatch 전용 (시작 폴더에 있으면 안 됨)
+                    (d / name).unlink(missing_ok=True)
                 lines.append(f"3ds Max {ver}: 설치됨")
             except OSError as e:
                 lines.append(f"3ds Max {ver}: 실패 ({e})")

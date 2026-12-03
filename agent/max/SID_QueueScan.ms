@@ -2,7 +2,9 @@
 -- 씬을 열어 카메라·프레임·해상도·렌더러·출력 경로·누락 파일을 JSON 으로 남긴다.
 -- 실행: 3dsmaxbatch.exe SID_QueueScan.ms -sceneFile <씬> -mxsString task:<작업 파일 경로>
 
-try (callbacks.removeScripts id:#SIDRenderMonitor) catch ()  -- 시작 스크립트의 알림 연동은 끔
+-- 주의: 3ds Max 시작 폴더(startup)에 넣지 마세요. task 인자가 없으면 아무것도 하지 않아요.
+
+fn SIDQ_taskArg = (try (maxOps.mxsCmdLineArgs[#task]) catch (undefined))
 
 fn SIDQ_esc s = (
 	s = s as string
@@ -42,7 +44,7 @@ fn SIDQ_missing = (
 )
 
 fn SIDQ_scan = (
-	local taskFile = maxOps.mxsCmdLineArgs[#task]
+	local taskFile = SIDQ_taskArg()
 	local p = SIDQ_params taskFile
 	local outFile = p["out"]
 
@@ -94,4 +96,7 @@ fn SIDQ_scan = (
 	format "SID 대기열 점검 완료: %\n" outFile
 )
 
-try (SIDQ_scan()) catch (format "SID 대기열 점검 실패: %\n" (getCurrentException()))
+if SIDQ_taskArg() != undefined do (
+	try (callbacks.removeScripts id:#SIDRenderMonitor) catch ()  -- 시작 스크립트의 알림 연동은 끔
+	try (SIDQ_scan()) catch (format "SID 대기열 점검 실패: %\n" (getCurrentException()))
+)
