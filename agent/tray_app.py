@@ -41,6 +41,20 @@ def mtime(p):
         return 0
 
 
+def low_priority():
+    """렌더·작업 프로그램과 경쟁하지 않도록 CPU·디스크 우선순위를 낮춘다."""
+    try:
+        import psutil
+        p = psutil.Process()
+        if sys.platform == "win32":
+            p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            p.ionice(psutil.IOPRIO_LOW)
+        else:
+            p.nice(10)
+    except Exception as e:
+        log.debug("우선순위 조정 실패: %s", e)
+
+
 # ---------------------------------------------------------------- 자동 실행 (레지스트리)
 def autostart_enabled():
     if sys.platform != "win32":
@@ -347,6 +361,7 @@ def main():
     if lock is None:
         return 0
     agent.setup_logging()
+    low_priority()
     log.info("SID 렌더 모니터 v%s 시작", VERSION)
     TrayApp().run()
     return 0

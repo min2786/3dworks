@@ -122,6 +122,10 @@ class Cloud:
         im.thumbnail((1600, 1600))
         p = self.data_dir / "shot.jpg"
         im.save(p, "JPEG", quality=72)
+        im.close()
+        del im
+        import gc
+        gc.collect()  # 4K 다중 모니터 캡처 직후 메모리를 바로 돌려준다
         self.image("shot", p)
 
     # -------------------------------------------------------- 전송 스레드
