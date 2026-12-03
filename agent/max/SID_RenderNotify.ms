@@ -124,6 +124,71 @@ fn SIDRN_onPostRender = (
 	)
 )
 
+-- ---------------------------------------------------------------- 원격 명령 (웹 대시보드 버튼)
+-- 에이전트가 events\cmd\cmd_<번호>.txt 를 만들면 Max 가 한가할 때(2초마다) 읽어서 실행한다.
+global SIDRN_cmdTimer
+
+fn SIDRN_cmdResult id ok msg = (
+	SIDRN_write ("{\"type\":\"cmd_result\",\"id\":" + id + ",\"ok\":" + (if ok then "true" else "false") + ",\"message\":" + (SIDRN_q msg) + "}")
+)
+
+fn SIDRN_runCommand f = (
+	local lines = (dotNetClass "System.IO.File").ReadAllLines f ((dotNetClass "System.Text.Encoding").UTF8)
+	deleteFile f
+	local id = "0"
+	local act = ""
+	local scene = ""
+	for ln in lines do (
+		local i = findString ln "="
+		if i != undefined do (
+			local k = substring ln 1 (i - 1)
+			local v = substring ln (i + 1) -1
+			case k of (
+				"id": id = v
+				"action": act = v
+				"scene": scene = v
+			)
+		)
+	)
+	if SIDRN_jobId != "" then (
+		SIDRN_cmdResult id false "이미 렌더 중이에요"
+	) else if act == "continue" and scene != "" and (toLower (maxFilePath + maxFileName)) != (toLower scene) then (
+		SIDRN_cmdResult id false ("지금 열린 씬이 달라요 (열린 씬: " + (if maxFileName == "" then "저장 안 됨" else maxFileName) + ")")
+	) else if act == "render" or act == "continue" then (
+		local oldSkip = undefined
+		if act == "continue" do (
+			try (oldSkip = skipRenderedFrames; skipRenderedFrames = true) catch ()
+		)
+		SIDRN_cmdResult id true (if act == "continue" then "이미 저장된 프레임은 건너뛰고 이어서 렌더를 시작했어요" else "열린 씬의 렌더를 시작했어요")
+		try (max quick render) catch (format "SID Render Monitor: 렌더 시작 오류 %\n" (getCurrentException()))
+		if oldSkip != undefined do (try (skipRenderedFrames = oldSkip) catch ())
+	) else (
+		SIDRN_cmdResult id false ("알 수 없는 명령: " + act)
+	)
+)
+
+fn SIDRN_checkCommands = (
+	local files = getFiles (SIDRN_spool + "cmd\\cmd_*.txt")
+	if files.count > 0 do (
+		SIDRN_cmdTimer.Stop()
+		for f in files do (
+			try (SIDRN_runCommand f) catch (format "SID Render Monitor: 명령 처리 오류 %\n" (getCurrentException()))
+		)
+		SIDRN_cmdTimer.Start()
+	)
+)
+
+fn SIDRN_onTick sender args = (
+	try (SIDRN_checkCommands()) catch ()
+)
+
+try (SIDRN_cmdTimer.Stop()) catch ()
+SIDRN_cmdTimer = dotNetObject "System.Windows.Forms.Timer"
+SIDRN_cmdTimer.Interval = 2000
+dotNet.addEventHandler SIDRN_cmdTimer "Tick" SIDRN_onTick
+dotNet.setLifetimeControl SIDRN_cmdTimer #dotnet
+SIDRN_cmdTimer.Start()
+
 callbacks.removeScripts id:#SIDRenderMonitor
 callbacks.addScript #preRender "SIDRN_onPreRender()" id:#SIDRenderMonitor
 callbacks.addScript #postRenderFrame "SIDRN_onPostFrame()" id:#SIDRenderMonitor

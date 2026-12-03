@@ -53,6 +53,8 @@ class Cloud:
         self.enabled = bool(self.url and self.token)
         self.lock = threading.Lock()
         self.jobs, self.events, self.images, self.info = {}, [], {}, None
+        self.commands, self.cmd_results = [], []
+        self._last_poll = 0.0
         self.wake = threading.Event()
         self.stopped = False
         self._last_shot = 0.0
@@ -86,6 +88,18 @@ class Cloud:
             return
         with self.lock:
             self.images[key] = {"path": str(path), "delete": delete, "tries": 0}
+        self.wake.set()
+
+    def take_commands(self):
+        with self.lock:
+            cmds, self.commands = self.commands, []
+        return cmds
+
+    def cmd_result(self, cmd_id, ok, message):
+        if not self.enabled:
+            return
+        with self.lock:
+            self.cmd_results.append({"id": cmd_id, "ok": bool(ok), "message": str(message)[:500]})
         self.wake.set()
 
     def job_url(self, job_id):
@@ -153,16 +167,31 @@ class Cloud:
     def _run(self):
         backoff = 2
         while not self.stopped:
-            self.wake.wait(timeout=5)
+            self.wake.wait(timeout=4)
             self.wake.clear()
+            if time.time() - self._last_poll >= 4:  # 웹에서 보낸 원격 명령 확인
+                self._last_poll = time.time()
+                try:
+                    r = requests.get(self.url + "/api/agent/poll", timeout=15,
+                                     headers={"authorization": f"Bearer {self.token}"})
+                    if r.status_code == 200:
+                        cmds = r.json().get("commands", [])
+                        if cmds:
+                            log.info("원격 명령 수신: %s", [c["action"] for c in cmds])
+                            with self.lock:
+                                self.commands += cmds
+                except Exception as e:
+                    log.debug("명령 확인 실패: %s", e)
             with self.lock:
                 jobs, events, info = list(self.jobs.values()), list(self.events), self.info
-                self.jobs, self.events, self.info = {}, [], None
+                results = list(self.cmd_results)
+                self.jobs, self.events, self.info, self.cmd_results = {}, [], None, []
                 images = dict(self.images)
             ok = True
-            if jobs or events or info or not hasattr(self, "_beat") or time.time() - self._beat > 30:
+            if jobs or events or info or results or not hasattr(self, "_beat") or time.time() - self._beat > 30:
                 try:
-                    self._post("/api/agent/sync", {"info": info, "jobs": jobs, "events": events})
+                    self._post("/api/agent/sync", {"info": info, "jobs": jobs, "events": events,
+                                                   "cmd_results": results})
                     self._beat = time.time()
                 except Exception as e:
                     ok = False
@@ -171,6 +200,7 @@ class Cloud:
                         for j in jobs:
                             self.jobs.setdefault(j["id"], j)
                         self.events = (events + self.events)[-500:]
+                        self.cmd_results = results + self.cmd_results
                         if self.info is None:
                             self.info = info
             for key, it in images.items():

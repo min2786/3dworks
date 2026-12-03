@@ -136,6 +136,8 @@ class Monitor:
         self.pc = g.get("pc_name") or socket.gethostname()
         self.spool = Path(g.get("spool_dir", "C:/SIDRenderMonitor/events"))
         self.spool.mkdir(parents=True, exist_ok=True)
+        for old in (self.spool / "cmd").glob("cmd_*.txt"):  # 이전 실행에서 남은 원격 명령은 버림
+            old.unlink(missing_ok=True)
         self.poll = float(g.get("poll_seconds", 2))
         self.alerts = cfg["alerts"]
         self.apps = cfg["apps"]
@@ -145,6 +147,7 @@ class Monitor:
         self.proc_missing, self.disk_alerted, self.children = {}, {}, {}
         self._last_proc = self._last_disk = self._last_clean = self._last_stage = 0.0
         self.cloud = Cloud(cfg, DATA)
+        self.pending_cmds = {}  # 3ds Max 스크립트 응답을 기다리는 명령 {id: 마감 시각}
         self._force_shot = False
         self.vray_log = os.path.expandvars(self.apps.get("max", {}).get("vray_log", "%TEMP%\\vraylog.txt"))
         self.dirty = False
@@ -194,6 +197,7 @@ class Monitor:
         self.cloud.stopped = True
 
     def step(self):
+        self.handle_remote()
         self.process_spool()
         self.tick()
         self.handle_commands()
@@ -239,7 +243,7 @@ class Monitor:
             "frame_secs": [round(x, 1) for x in job.get("secs_all", [])][:20000],
             "outputs": job["outputs"], "items": job.get("items"), "started": job["started"],
             "ended": job.get("ended"), "warned": job["warned"], "avg": round(avg, 1) if avg else None,
-            "eta": self.eta(job), "stage": job.get("stage"),
+            "eta": self.eta(job), "stage": job.get("stage"), "paused": bool(job.get("paused")),
         })
 
     def latest_output(self, job):
@@ -284,6 +288,157 @@ class Monitor:
         self.dirty = True
 
     # ------------------------------------------------------------ 이벤트
+    # ------------------------------------------------------------ 원격 명령 (웹 버튼)
+    def handle_remote(self):
+        for c in self.cloud.take_commands():
+            cid, action = c.get("id"), c.get("action")
+            try:
+                res = self.run_command(c)
+            except Exception as e:
+                log.exception("원격 명령 오류")
+                res = (False, f"오류: {e}")
+            if res is not None:  # None: 3ds Max 스크립트 응답을 기다리는 중
+                ok, msg = res
+                log.info("원격 명령 %s → %s %s", action, "성공" if ok else "실패", msg)
+                self.cloud.cmd_result(cid, ok, msg)
+
+    def max_pids(self):
+        pw = self.procs.get("max")
+        return list(pw.procs) if pw else []
+
+    def target_job(self, c, active=True):
+        jid = c.get("job")
+        if active:
+            job = self.jobs.get(jid) if jid else None
+            return job or (next(iter(self.jobs.values())) if not jid and self.jobs else None)
+        return next((h for h in reversed(self.history) if h["id"] == jid), None)
+
+    def run_command(self, c):
+        action = c.get("action")
+        if action in ("stop", "pause", "resume"):
+            job = self.target_job(c)
+            if not job:
+                return False, "진행 중인 렌더가 없어요"
+            return getattr(self, f"cmd_{action}")(job)
+        if action == "start":
+            return self.cmd_max_render(c, "render")
+        if action == "continue":
+            job = self.target_job(c, active=False)
+            if not job:
+                return False, "이어서 렌더할 기록을 찾지 못했어요"
+            if job["app"] != "max":
+                return False, "이어서 렌더는 3ds Max 렌더만 가능해요 (AE는 '다시 렌더')"
+            return self.cmd_max_render(c, "continue", job["scene"])
+        if action == "rerender":
+            job = self.target_job(c, active=False)
+            if not job or job["app"] != "ae" or not job.get("aerender"):
+                return False, "다시 렌더할 After Effects 기록을 찾지 못했어요"
+            if any(j["app"] == "ae" for j in self.jobs.values()):
+                return False, "After Effects 렌더가 이미 진행 중이에요"
+            new_id = "ae_" + time.strftime("%Y%m%d%H%M%S")
+            self.on_ae_request({"job": new_id, "project": job["scene"], "aerender": job["aerender"],
+                                "expected": job["expected"], "outputs": job["outputs"], "items": job.get("items", [])})
+            return (True, "백그라운드 렌더를 다시 시작했어요") if new_id in self.jobs else (False, "시작하지 못했어요")
+        return False, f"알 수 없는 명령: {action}"
+
+    def cmd_stop(self, job):
+        job["stop_requested"] = True
+        if job.get("managed"):
+            import winctl
+            if job.get("paused"):
+                winctl.suspend([job["pid"]], False)
+            child = self.children.get(job["id"])
+            try:
+                import psutil
+                p = psutil.Process(job["pid"])
+                for q in p.children(recursive=True) + [p]:
+                    q.terminate()
+            except Exception:
+                if child:
+                    child.terminate()
+            return True, "After Effects 백그라운드 렌더를 종료했어요"
+        import winctl
+        pids = self.max_pids()
+        if job.get("paused") and job.get("pause_method") == "suspend":
+            winctl.suspend(pids, False)
+        job["paused"] = False
+        ok, msg, seen = winctl.click(pids, "cancel")
+        if ok:
+            return True, f"렌더 취소: {msg}"
+        if winctl.press_escape(pids):
+            return True, "렌더 창에 ESC(취소)를 보냈어요" + (f" (찾은 버튼: {', '.join(seen)})" if seen else "")
+        return False, msg + (f" (찾은 버튼: {', '.join(seen)})" if seen else "")
+
+    def cmd_pause(self, job):
+        if job.get("paused"):
+            return True, "이미 일시정지 상태예요"
+        import winctl
+        if job.get("managed"):
+            if not winctl.suspend([job["pid"]], True):
+                return False, "프로세스를 일시정지하지 못했어요"
+            job.update(paused=True, pause_method="suspend")
+            self.push(job)
+            return True, "After Effects 백그라운드 렌더를 일시정지했어요 (메모리는 그대로 유지)"
+        pids = self.max_pids()
+        ok, msg, seen = winctl.click(pids, "pause")
+        if ok:  # V-Ray 가 Pause 버튼을 따르는지 10초 뒤 CPU 로 확인
+            job.update(paused=True, pause_method="button", _pause_check=time.time() + 10)
+            self.push(job)
+            return True, f"{msg} (10초 뒤 실제로 멈췄는지 확인해요)"
+        if winctl.suspend(pids, True):
+            job.update(paused=True, pause_method="suspend")
+            self.push(job)
+            return True, "3ds Max를 일시정지했어요. 재개할 때까지 Max 화면도 멈춰 있어요"
+        return False, msg
+
+    def verify_pause(self, job):
+        job.pop("_pause_check", None)
+        pw = self.procs.get("max")
+        limit = self.apps.get("max", {}).get("cpu_idle_percent", 5) * 2
+        if job.get("pause_method") == "button" and pw and pw.cpu is not None and pw.cpu > limit:
+            import winctl
+            winctl.click(self.max_pids(), "resume")  # 버튼 상태를 되돌리고 프로세스째 정지
+            if winctl.suspend(self.max_pids(), True):
+                job["pause_method"] = "suspend"
+                self.send(f"⏸️ 일시정지 방식 변경 · {self.pc}\n{self.scene(job)}\nPause 버튼이 V-Ray에 적용되지 않아 "
+                          f"3ds Max를 프로세스째 일시정지했어요. 재개할 때까지 Max 화면도 멈춰 있어요.",
+                          level="info", job=job, kind="command")
+
+    def cmd_resume(self, job):
+        if not job.get("paused"):
+            return True, "일시정지 상태가 아니에요"
+        import winctl
+        pids = [job["pid"]] if job.get("managed") else self.max_pids()
+        if job.get("pause_method") == "suspend":
+            ok = winctl.suspend(pids, False)
+            msg = "렌더를 재개했어요" if ok else "재개하지 못했어요"
+        else:
+            ok, msg, _seen = winctl.click(pids, "resume")
+            if not ok:
+                ok, msg, _seen = winctl.click(pids, "pause")  # 같은 버튼이 토글인 경우
+        if ok:
+            job["paused"] = False
+            job.pop("_pause_check", None)
+            job["last_progress"] = job["last_busy"] = time.time()
+            self.push(job)
+        return ok, msg
+
+    def cmd_max_render(self, c, action, scene=""):
+        """3ds Max 스크립트에 렌더 시작을 요청 (Max 가 한가할 때 2초 안에 처리)."""
+        pw = self.procs.get("max")
+        if pw is not None and not pw.alive:
+            return False, "3ds Max가 꺼져 있어요"
+        if any(j["app"] == "max" for j in self.jobs.values()):
+            return False, "3ds Max가 이미 렌더 중이에요"
+        d = self.spool / "cmd"
+        d.mkdir(exist_ok=True)
+        cid = int(c["id"])
+        tmp = d / f"cmd_{cid}.tmp"
+        tmp.write_text(f"id={cid}\naction={action}\nscene={scene}\n", encoding="utf-8")
+        os.replace(tmp, d / f"cmd_{cid}.txt")
+        self.pending_cmds[cid] = time.time() + 25
+        return None
+
     def process_spool(self):
         for f in sorted(self.spool.glob("evt_*.json")):
             try:
@@ -313,6 +468,10 @@ class Monitor:
             self.on_end(e)
         elif t == "ae_request":
             self.on_ae_request(e)
+        elif t == "cmd_result":  # 3ds Max 스크립트가 원격 명령을 처리한 결과
+            cid = int(e.get("id", 0))
+            if self.pending_cmds.pop(cid, None) is not None:
+                self.cloud.cmd_result(cid, e.get("ok"), e.get("message", ""))
         else:
             log.warning("알 수 없는 이벤트: %s", e)
 
@@ -368,7 +527,7 @@ class Monitor:
             p = subprocess.Popen([exe, "-project", proj], stdout=lf, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, creationflags=flags)
         self.children[job["id"]] = p
-        job.update(managed=True, pid=p.pid, log=str(log_path), log_pos=0, comps_done=0, errors=[],
+        job.update(managed=True, pid=p.pid, log=str(log_path), log_pos=0, comps_done=0, errors=[], aerender=exe,
                    seq_tracked=False, start_notified=True)
         self.push(job)
         self.send(self.msg_start(job), level="info", job=job, kind="start")
@@ -404,7 +563,9 @@ class Monitor:
         self.children.pop(job["id"], None)
         exp, n_items = job["expected"], len(job.get("items", [])) or 1
         finished = job["comps_done"] >= n_items or (exp and job["done"] >= exp)
-        if rc not in (None, 0) or (job["errors"] and not finished):
+        if job.get("stop_requested") and not finished:
+            result = "stopped"
+        elif rc not in (None, 0) or (job["errors"] and not finished):
             result = "error"
         elif finished:
             result = "ok"
@@ -449,6 +610,8 @@ class Monitor:
             exp = job["expected"]
             # 프레임 이벤트가 하나도 없으면(단일 이미지 등) 개수로 판단할 수 없어 완료로 본다
             result = "ok" if (exp is None or job["done"] == 0 or job["done"] >= exp) else "partial"
+            if result == "partial" and job.get("stop_requested"):
+                result = "stopped"
         else:
             results = e.get("results", [])
             job["results"], job["error"] = results, e.get("error", "")
@@ -511,11 +674,18 @@ class Monitor:
                 self.poll_ae(job, now)
                 if job["status"] != "active":
                     continue
+                if job.get("paused"):
+                    job["last_progress"] = job["last_busy"] = now
                 if not job["warned"] and job["done"] == 0 and el > a["stall_first_minutes"] * 60:
                     job["warned"] = "stall"
                     self.push(job)
                     self.send(f"⚠️ 렌더가 멈춘 것 같아요 · {self.pc}\n{self.scene(job)}\n"
                               f"시작 후 {mu.fmt_dur(el)} 동안 완료된 프레임이 없어요.", level="warn", job=job, kind="stall")
+
+            if job.get("paused"):  # 원격 일시정지 중에는 멈춤 경고를 하지 않음
+                job["last_progress"] = job["last_busy"] = now
+                if job.get("_pause_check") and now >= job["_pause_check"]:
+                    self.verify_pause(job)
 
             if not job["start_notified"] and el >= a["start_notify_after_seconds"]:
                 job["start_notified"] = True
@@ -599,6 +769,12 @@ class Monitor:
         max_rendering = any(j["app"] == "max" for j in self.jobs.values())
         render_pids = list(self.procs["max"].procs) if max_rendering and "max" in self.procs else None
         self.cloud.periodic({app: pw.alive for app, pw in self.procs.items()}, self._force_shot, render_pids)
+        for cid, deadline in list(self.pending_cmds.items()):
+            if now > deadline:
+                self.pending_cmds.pop(cid)
+                (self.spool / "cmd" / f"cmd_{cid}.txt").unlink(missing_ok=True)  # 늦게 실행되지 않도록 삭제
+                self.cloud.cmd_result(cid, False, "3ds Max가 응답하지 않아요. Max가 켜져 있는지, 다른 작업(대화상자 등) 중인지 "
+                                                  "확인하세요. 스크립트를 처음 설치했다면 Max를 다시 시작해야 해요.")
         self._force_shot = False
 
     def check_disk(self, now):

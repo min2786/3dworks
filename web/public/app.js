@@ -82,6 +82,7 @@ function sceneName(j) {
 function statusChip(j, pcOnline = true) {
   if (j.status === "active" && !pcOnline) return `<span class="chip error cut">PC 연결 끊김</span>`;
   if (j.status === "active") {
+    if (j.paused) return `<span class="chip warn cut">⏸ 일시정지됨</span>`;
     if (j.warned) return `<span class="chip warn cut">멈춤 의심</span>`;
     return `<span class="chip run cut"><i class="dot run"></i>렌더 중</span>`;
   }
@@ -140,6 +141,50 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { $("#ligh
 document.addEventListener("click", (e) => {
   const z = e.target.closest("[data-zoom]");
   if (z) { e.preventDefault(); lightbox(z.dataset.zoom, z.dataset.cap); }
+});
+
+// ------------------------------------------------------------------ 원격 제어 버튼
+const CONFIRM = {
+  stop: "렌더를 종료할까요?\n지금까지 저장된 프레임은 그대로 남아요.",
+  start: "지금 3ds Max에 열려 있는 씬을 현재 렌더 설정으로 렌더할까요?\nPC에서 작업 중이면 렌더하는 동안 Max를 쓸 수 없어요.",
+  continue: "이어서 렌더할까요?\n같은 씬이 Max에 열려 있어야 하고, 이미 저장된 프레임은 건너뛰어요.",
+  rerender: "After Effects 백그라운드 렌더를 다시 시작할까요?",
+};
+function cmdBtn(action, label, pcId, jobId, cls = "ghost") {
+  return `<button class="btn ${cls}" data-cmd="${action}" data-pc="${esc(pcId)}" data-job="${esc(jobId || "")}">${label}</button>`;
+}
+function jobControls(j, pc) {
+  if (!pc || !pc.online) return "";
+  if (j.status === "active") {
+    return (j.paused ? cmdBtn("resume", "▶ 재개", pc.id, j.id, "") : cmdBtn("pause", "⏸ 일시정지", pc.id, j.id))
+      + cmdBtn("stop", "⏹ 렌더 종료", pc.id, j.id, "danger");
+  }
+  if (j.result !== "ok" && j.app === "max") return cmdBtn("continue", "↻ 이어서 렌더", pc.id, j.id, "");
+  if (j.app === "ae") return cmdBtn("rerender", "↻ 다시 렌더", pc.id, j.id);
+  return "";
+}
+function cmdStatus(cmds, jobId) {
+  const c = (cmds || []).find((x) => !jobId || !x.job_id || x.job_id === jobId);
+  if (!c || now() - (c.done_at || c.created) > 300) return "";
+  const map = { pending: ["⏳", "PC에 전달하는 중…", ""], sent: ["⏳", "PC가 처리하는 중…", ""],
+    done: ["✅", c.result || "완료", "ok"], failed: ["❌", c.result || "실패", "error"],
+    expired: ["⌛", "PC가 응답하지 않아 취소됐어요", "error"] };
+  const [icon, text, cls] = map[c.status] || ["", c.status, ""];
+  return `<div class="cmdline ${cls} cut">${icon} 원격 ${esc(c.label)} · ${esc(text)}</div>`;
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-cmd]");
+  if (!b) return;
+  const action = b.dataset.cmd;
+  if (CONFIRM[action] && !confirm(CONFIRM[action])) return;
+  b.disabled = true;
+  try {
+    await api(`/api/pcs/${b.dataset.pc}/commands`, { method: "POST", body: { action, job_id: b.dataset.job || null } });
+    tick();
+  } catch (err) {
+    if (err.message !== "login") alert(err.message);
+    b.disabled = false;
+  }
 });
 
 // ------------------------------------------------------------------ 로그인
@@ -318,7 +363,11 @@ async function pcView(id, first) {
   $("#pcTitle").textContent = pc.name;
   $("#pcChips").innerHTML = `<span class="chip ${pc.online ? "ok" : ""} cut"><i class="dot ${pc.online ? "on" : ""}"></i>${pc.online ? "온라인" : "오프라인"}</span>
     <span class="chip cut">마지막 신호 ${ago(pc.last_seen)}</span>${info.hostname ? `<span class="chip cut">${esc(info.hostname)}</span>` : ""}`;
-  $("#pcRemote").innerHTML = remoteBtn(pc, false) || `<span class="dim" style="font-size:13px">SID Remote 주소를 설정에서 입력하면 바로가기가 생겨요</span>`;
+  const idle = !d.jobs.some((j) => j.status === "active");
+  const canStart = pc.online && idle && (info.apps || {}).max;
+  $("#pcRemote").innerHTML = `<div class="controls">${canStart ? cmdBtn("start", "▶ 열린 씬 렌더 시작", pc.id, "", "") : ""}${remoteBtn(pc, false)}</div>`
+    + (pc.remote_url ? "" : `<div class="dim" style="font-size:12px;margin-top:6px;text-align:right">SID Remote 주소를 설정에서 입력하면 바로가기가 생겨요</div>`)
+    + cmdStatus(d.commands);
   $("#pcShot").innerHTML = pc.shot_ts
     ? `<div class="shot cut" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt=""><span class="age">${shotLabel(info)} ${stamp(pc.shot_ts)} · ${ago(pc.shot_ts)}</span></div>`
     : `<div class="shot cut"><div class="empty">스크린샷이 아직 없어요 (에이전트가 5분마다 올려요)</div></div>`;
@@ -409,7 +458,8 @@ async function jobView(id) {
       <div class="dim" style="font-size:13px">${j.expected > 1 ? `${(j.done || 0) + 1}번째 / 총 ${j.expected}장` : "단일 이미지 렌더"}</div>
       ${st ? `<div class="stage"><div style="display:flex;justify-content:space-between"><span>${esc(st.text || "")}</span><span class="num">${st.pct != null ? Math.round(st.pct) + "%" : ""}</span></div>
         <div class="bar"><i style="width:${st.pct || 0}%"></i></div></div>` : ""}
-      ${j.warned ? `<div class="alert cut" style="margin-top:14px">⚠️ ${warnText(j.warned)}</div>` : ""}`;
+      ${j.paused ? `<div class="alert cut" style="margin-top:14px">⏸ 원격으로 일시정지된 상태예요. [재개]를 누르면 이어서 렌더해요.</div>`
+        : j.warned ? `<div class="alert cut" style="margin-top:14px">⚠️ ${warnText(j.warned)}</div>` : ""}`;
   } else {
     nowPanel = `<div class="label">렌더 결과</div>
       <div class="big ${j.result === "ok" ? "done" : "bad"}">${rt}</div>
@@ -450,8 +500,9 @@ async function jobView(id) {
       <div><h1>${esc(sceneName(j))}</h1>
         <div class="chips">${statusChip(j, pc.online !== false)}<span class="chip cut">${APP[j.app] || esc(j.app)}</span>
           ${j.renderer ? `<span class="chip cut">${esc(j.renderer)}</span>` : ""}<span class="chip cut">${esc(pc.name || "")}</span></div></div>
-      <div class="no-print" style="display:flex;gap:8px">${remoteBtn(pc, false)}${!active ? `<button class="btn ghost" onclick="window.print()">리포트 인쇄 / PDF</button>` : ""}</div>
+      <div class="no-print controls">${jobControls(j, pc)}${remoteBtn(pc, false)}${!active ? `<button class="btn ghost" onclick="window.print()">리포트 인쇄 / PDF</button>` : ""}</div>
     </div>
+    ${cmdStatus(d.commands, j.id)}
     <div class="hero">
       <div class="card cut now-frame">${nowPanel}</div>
       ${lastPanel}

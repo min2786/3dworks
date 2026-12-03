@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   outputs TEXT, items TEXT,
   started INTEGER, ended INTEGER, updated INTEGER,
   warned TEXT, avg REAL, eta REAL,
-  stage TEXT               -- JSON: V-Ray 단계/퍼센트
+  stage TEXT,              -- JSON: V-Ray 단계/퍼센트
+  paused INTEGER           -- 원격 일시정지 중이면 1
 );
 CREATE INDEX IF NOT EXISTS jobs_pc ON jobs(pc_id, started DESC);
 CREATE TABLE IF NOT EXISTS events (
@@ -54,3 +55,16 @@ CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   expires INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS commands (   -- 웹에서 보낸 원격 명령
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pc_id TEXT NOT NULL,
+  job_id TEXT,
+  action TEXT NOT NULL,    -- stop | pause | resume | start | continue | rerender
+  args TEXT,
+  created INTEGER NOT NULL,
+  expires INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | sent | done | failed | expired
+  result TEXT,
+  done_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS commands_pc ON commands(pc_id, status);
