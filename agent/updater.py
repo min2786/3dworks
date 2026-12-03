@@ -124,6 +124,42 @@ def download(info, dest_dir, progress=None):
     raise RuntimeError("설치 파일을 준비하지 못했어요. 이미 업데이트가 진행 중일 수 있어요. 잠시 뒤 다시 시도해 주세요.")
 
 
+def recheck():
+    """'지금 업데이트'를 누른 순간 최신 버전을 다시 확인한다.
+
+    예전에 확인해 둔 정보로 받으면 그사이 새 버전이 나왔을 때 지난 버전을 받게 된다.
+    더 새 버전이 없으면 None.
+    """
+    info = latest()
+    return info if is_newer(info) else None
+
+
+class InstallLock:
+    """트레이와 설정 창이 동시에 업데이트하지 않도록 막는 잠금 (10분 지나면 무효)."""
+
+    def __init__(self, dest_dir):
+        self.path = Path(dest_dir) / "installing.lock"
+
+    def acquire(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if time.time() - self.path.stat().st_mtime > 600:
+                self.path.unlink()
+        except OSError:
+            pass
+        try:
+            os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            return False
+
+    def release(self):
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
 def run_installer(path):
     """설치 프로그램을 조용히 실행한다. 설치가 끝나면 설치 프로그램이 앱을 다시 실행한다."""
     flags = 0

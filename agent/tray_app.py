@@ -259,8 +259,20 @@ class TrayApp:
         if self.installing or not self.update_info:
             return
         self.installing = True
-        info = self.update_info
+        lock = updater.InstallLock(agent.DATA / "updates")
+        if not lock.acquire():
+            self.notify("다른 창에서 이미 업데이트하고 있어요.", "업데이트")
+            self.installing = False
+            return
         try:
+            info = updater.recheck()  # 누른 순간 최신 버전을 다시 확인 (지난 버전을 받지 않도록)
+            if not info:
+                self.update_info = None
+                self.notify(f"이미 최신 버전이에요 (v{VERSION}).", "업데이트")
+                lock.release()
+                self.installing = False
+                return
+            self.update_info = info
             self.notify(f"v{info['version']} 내려받는 중…", "업데이트")
             path = updater.download(info, agent.DATA / "updates")
             self.send(f"⬆️ SID 렌더 모니터 업데이트 설치 · {self.monitor.pc}\nv{VERSION} → v{info['version']} "
@@ -275,6 +287,7 @@ class TrayApp:
             log.exception("업데이트 실패")
             self.notify(f"업데이트 실패: {e}", "업데이트")
             self.send(f"❌ 업데이트 실패 · {self.monitor.pc}\n{e}", level="warn")
+            lock.release()
             self.installing = False
 
     def after_update_report(self):

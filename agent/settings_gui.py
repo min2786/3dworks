@@ -309,28 +309,44 @@ class SettingsApp:
         self.btn_update.configure(state="disabled")
         self.prog.grid()
         self.v_prog.set(0)
-        mb = info.get("size", 0) / 1024 / 1024
+        self.v_upd.set("최신 버전을 다시 확인하는 중…")
+        cur = {"info": info}
+        lock = updater.InstallLock(agent.DATA / "updates")
 
         def progress(got, total):
             pct = got * 100 / total if total else 0
+            ver, mb = cur["info"]["version"], cur["info"].get("size", 0) / 1024 / 1024
             self.root.after(0, lambda: (self.v_prog.set(pct), self.v_upd.set(
-                f"v{info['version']} 내려받는 중… {pct:.0f}% ({got / 1024 / 1024:.1f}/{mb:.1f}MB)")))
+                f"v{ver} 내려받는 중… {pct:.0f}% ({got / 1024 / 1024:.1f}/{mb:.1f}MB)")))
+
+        def work():
+            if not lock.acquire():
+                raise RuntimeError("트레이에서 이미 업데이트하고 있어요. 잠시 뒤 자동으로 다시 실행돼요.")
+            try:
+                fresh = updater.recheck()  # 누른 순간 최신 버전을 다시 확인 (지난 버전을 받지 않도록)
+                if not fresh:
+                    lock.release()
+                    return None
+                cur["info"] = fresh
+                return updater.download(fresh, agent.DATA / "updates", progress)
+            except Exception:
+                lock.release()
+                raise
 
         def done(path, err):
-            if err:
+            if err or not path:
                 self.prog.grid_remove()
-                self.btn_update.configure(state="normal")
-                self.v_upd.set(f"업데이트 실패: {err}")
+                self.btn_update.configure(state="normal" if err else "disabled")
+                self.v_upd.set(f"업데이트 실패: {err}" if err else f"이미 최신 버전이에요 (v{VERSION})")
                 return
             self.v_prog.set(100)
-            self.v_upd.set("설치하는 중… 잠시 후 SID 렌더 모니터가 다시 실행돼요.")
+            self.v_upd.set(f"v{cur['info']['version']} 설치하는 중… 잠시 후 SID 렌더 모니터가 다시 실행돼요.")
             st = agent.read_settings()
             st["updating_from"] = VERSION  # 다시 실행되면 '업데이트 완료' 알림
             agent.write_settings(st)
             updater.run_installer(path)
             self.root.after(2500, self.root.destroy)
-        self.bg(lambda: updater.download(info, agent.DATA / "updates", progress), done)
-
+        self.bg(work, done)
 
 def main():
     root = tk.Tk()
