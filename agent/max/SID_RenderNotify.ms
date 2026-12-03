@@ -1,4 +1,4 @@
--- SID Render Monitor : 3ds Max 렌더 알림 연동
+﻿-- SID Render Monitor : 3ds Max 렌더 알림 연동
 -- 렌더 시작 / 프레임 완료 / 렌더 종료 때 이벤트 파일을 남겨 에이전트가 읽게 한다.
 -- 설치: 3ds Max 시작 스크립트 폴더에 복사 (MAXScript Listener 에서  getDir #userStartupScripts  로 위치 확인)
 
