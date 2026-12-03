@@ -20,6 +20,7 @@ except ImportError:
 
 IMG_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".tga", ".bmp", ".exr"}
 PIL_EXT = IMG_EXT - {".exr"}
+THUMB_EXT = PIL_EXT | {".exr"}
 VID_EXT = {".mov", ".mp4", ".avi", ".mkv", ".mxf"}
 
 
@@ -135,10 +136,18 @@ def make_thumbnail(src, dest_dir, max_side=1280):
     dest = dest_dir / f"thumb_{int(time.time() * 1000)}.jpg"
     if ext in VID_EXT:
         return _video_thumb(src, dest, max_side)
-    if Image is None or ext not in PIL_EXT:
+    if Image is None or ext not in THUMB_EXT:
         return None
     try:
+        if ext == ".exr":
+            im = open_exr(src, max_side)
+            if im is None:
+                return None
+            im.thumbnail((max_side, max_side))
+            im.save(dest, "JPEG", quality=85)
+            return str(dest)
         with Image.open(src) as im:
+            im.draft("RGB", (max_side, max_side))  # JPEG 는 작게 디코드
             im.load()
             if im.mode in ("I;16", "I;16B", "I;16L", "I"):
                 im = im.convert("I").point(lambda v: v * (1 / 256)).convert("L")
@@ -154,6 +163,80 @@ def make_thumbnail(src, dest_dir, max_side=1280):
         return str(dest)
     except Exception:
         return None
+
+
+def open_exr(path, max_side=480):
+    """EXR(V-Ray 출력)에서 RGB 채널만 읽어 sRGB 로 바꾼 작은 이미지. 실패하면 None.
+
+    멀티채널 EXR 이어도 R·G·B 세 채널만 읽어 메모리를 적게 쓴다.
+    """
+    try:
+        import Imath
+        import numpy as np
+        import OpenEXR
+    except ImportError:
+        return None
+    f = OpenEXR.InputFile(str(path))
+    try:
+        hdr = f.header()
+        dw = hdr["dataWindow"]
+        w, h = dw.max.x - dw.min.x + 1, dw.max.y - dw.min.y + 1
+        names = list(hdr["channels"].keys())
+        pick = []
+        for c in ("R", "G", "B"):
+            if c in names:
+                pick.append(c)
+            else:  # 레이어 이름이 붙은 경우 (예: RGB_color.R)
+                cand = [n for n in names if n.endswith("." + c)]
+                pick.append(sorted(cand, key=len)[0] if cand else None)
+        if None in pick:
+            pick = [names[0]] * 3  # 흑백 등
+        pt = Imath.PixelType(Imath.PixelType.HALF)
+        step = max(1, max(w, h) // (max_side * 2))
+        chans = []
+        for c in pick:
+            a = np.frombuffer(f.channel(c, pt), dtype=np.float16).reshape(h, w)[::step, ::step]
+            chans.append(a.astype(np.float32))
+    finally:
+        f.close()
+    x = np.clip(np.nan_to_num(np.stack(chans, -1)), 0, 1)
+    x = np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1 / 2.4) - 0.055)  # 선형 → sRGB
+    return Image.fromarray((x * 255 + 0.5).astype(np.uint8), "RGB")
+
+
+_FRAME_RE = {}
+
+
+def frame_files(outputs, since, min_age=2.0):
+    """출력 폴더에서 렌더 시작 이후 저장된 '본 이미지' 파일을 프레임 번호별로 찾는다.
+
+    'shot_.exr' 로 설정하면 Max 는 shot_0012.exr, V-Ray 는 shot_.0012.exr 로 저장한다.
+    렌더 엘리먼트(shot_.VRayDenoiser.0012.exr 등)는 제외한다. 결과: {프레임: 경로}
+    """
+    found, now = {}, time.time()
+    for o in outputs:
+        name = basename(o)
+        stem, ext = os.path.splitext(name)
+        d = dirname(o)
+        if not d or not os.path.isdir(d):
+            continue
+        key = (stem.lower(), ext.lower())
+        rx = _FRAME_RE.get(key)
+        if rx is None:
+            rx = _FRAME_RE[key] = re.compile(r"^" + re.escape(stem) + r"\.?(\d+)?" + re.escape(ext) + r"$", re.I)
+        try:
+            for ent in os.scandir(d):
+                m = rx.match(ent.name)
+                if not m:
+                    continue
+                st = ent.stat()
+                if st.st_mtime < since or now - st.st_mtime < min_age:
+                    continue
+                fr = int(m[1]) if m[1] is not None else None
+                found.setdefault(fr, ent.path)
+        except OSError:
+            pass
+    return found
 
 
 def _video_thumb(src, dest, max_side):

@@ -111,6 +111,7 @@ function warnText(w) {
   return w === "idle" ? "CPU 사용이 멈춘 상태예요. 오류 창이 떠 있는지 확인해 주세요."
     : "새 프레임이 한동안 나오지 않고 있어요.";
 }
+const shotLabel = (info) => (info && info.shot_kind === "render" ? "렌더 창" : "화면");
 function remoteBtn(pc, small = true) {
   return pc.remote_url
     ? `<a class="btn ghost ${small ? "small" : ""}" href="${esc(pc.remote_url)}" target="_blank" rel="noopener">SID Remote ↗</a>`
@@ -235,7 +236,7 @@ function pcCard(pc) {
   return `<div class="pc cut">
     ${shot}
       <span class="badge"><i class="dot ${pc.online ? (j ? "run" : "on") : ""}"></i>${pc.online ? (j ? "렌더 중" : "온라인") : `오프라인 · ${ago(pc.last_seen)}`}</span>
-      ${pc.shot_ts ? `<span class="age">화면 ${ago(pc.shot_ts)}</span>` : ""}
+      ${pc.shot_ts ? `<span class="age">${shotLabel(info)} ${ago(pc.shot_ts)}</span>` : ""}
     </div>
     <div class="pc-body">
       <div class="pc-name"><b>${esc(pc.name)}</b><span style="display:flex;gap:6px">${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}${LATEST && info.agent && isNewer(LATEST.v, info.agent) ? versionChip(info) : ""}</span></div>
@@ -319,7 +320,7 @@ async function pcView(id, first) {
     <span class="chip cut">마지막 신호 ${ago(pc.last_seen)}</span>${info.hostname ? `<span class="chip cut">${esc(info.hostname)}</span>` : ""}`;
   $("#pcRemote").innerHTML = remoteBtn(pc, false) || `<span class="dim" style="font-size:13px">SID Remote 주소를 설정에서 입력하면 바로가기가 생겨요</span>`;
   $("#pcShot").innerHTML = pc.shot_ts
-    ? `<div class="shot cut" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt=""><span class="age">화면 ${stamp(pc.shot_ts)} · ${ago(pc.shot_ts)}</span></div>`
+    ? `<div class="shot cut" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt=""><span class="age">${shotLabel(info)} ${stamp(pc.shot_ts)} · ${ago(pc.shot_ts)}</span></div>`
     : `<div class="shot cut"><div class="empty">스크린샷이 아직 없어요 (에이전트가 5분마다 올려요)</div></div>`;
   $("#pcSys").innerHTML = sysCard(info);
   $("#pcActive").innerHTML = d.jobs.filter((j) => j.status === "active").map((j) => `
@@ -382,14 +383,15 @@ async function jobView(id) {
   const nums = frameNumbers(j);
   let states = (j.states || "").padEnd(nums.length, j.status === "active" ? "Q" : "N").slice(0, nums.length);
   if (j.status !== "active") states = states.replace(/[QR]/g, "N");
-  const thumbs = new Set(d.thumbs);
+  const thumbTs = new Map(d.thumbs);  // 프레임 → 이미지 갱신 시각 (캐시 무효화용)
+  const thumbs = { has: (n) => thumbTs.has(n) };
   const doneIdx = [...states].map((s, i) => (s === "D" ? i : -1)).filter((i) => i >= 0);
   const curIdx = states.indexOf("R");
   const p = pct(j), rem = jobRemaining(j);
   const secs = j.frame_secs || [];
-  const timg = (n) => `/img/thumb:${j.id}:${n}`;
+  const timg = (n) => `/img/thumb:${j.id}:${n}?t=${thumbTs.get(n) || 0}`;
   const lastSrc = d.last_ts ? `/img/last:${j.id}?t=${d.last_ts}` : null;
-  const lastDone = doneIdx.length ? nums[doneIdx[doneIdx.length - 1]] : null;
+  const lastDone = thumbTs.size ? Math.max(...thumbTs.keys()) : (doneIdx.length ? nums[doneIdx[doneIdx.length - 1]] : null);
   const active = j.status === "active";
   const [rt, rc] = RESULT[j.result] || ["종료", ""];
 

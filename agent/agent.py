@@ -242,31 +242,46 @@ class Monitor:
             "eta": self.eta(job), "stage": job.get("stage"),
         })
 
-    def upload_frame_images(self, job, first, last):
-        """프레임 first..last(1부터 센 순번)의 썸네일을 올린다."""
+    def latest_output(self, job):
+        """이번 렌더에서 저장된 가장 최근 프레임의 본 이미지 파일."""
+        files = mu.frame_files(job["outputs"], job["started"] - 5, min_age=0)
+        if files:
+            return files[max(files, key=lambda k: -1 if k is None else k)]
+        return mu.newest_image(job["outputs"], job["started"] - 5)
+
+    def scan_thumbs(self, job, final=False):
+        """출력 폴더의 실제 렌더 파일로 프레임 썸네일을 만든다 (파일 이름의 프레임 번호 기준).
+
+        렌더가 끝난 프레임만 처리하고, 한 번에 최대 6장씩 (PC 부담을 줄이려고) 처리한다.
+        """
         if not self.cloud.enabled:
             return
-        latest = None
-        for k in range(first, last + 1):
-            p = self.spool / f"thumb_{job['id']}_{k}.jpg"  # 3ds Max 스크립트가 남긴 프레임 썸네일
-            if p.exists():
-                self.cloud.image(f"thumb:{job['id']}:{self.frame_num(job, k - 1)}", p, delete=True)
-                latest = p
-        if latest is None:  # 썸네일이 없으면 출력 폴더의 최신 이미지로
-            src = mu.newest_image(job["outputs"], job["started"] - 5)
-            if src:
-                t = mu.make_thumbnail(src, DATA / "thumbs", max_side=480)
-                if t:
-                    self.cloud.image(f"thumb:{job['id']}:{self.frame_num(job, last - 1)}", t)
-                    latest = Path(t)
-        if latest is not None:
-            dst = DATA / f"last_{job['id']}.jpg"
-            try:
-                import shutil
-                shutil.copyfile(latest, dst)
-                self.cloud.image(f"last:{job['id']}", dst)
-            except OSError:
-                pass
+        files = mu.frame_files(job["outputs"], job["started"] - 5, min_age=0 if final else 2)
+        if not files:
+            return
+        have = set(job.get("thumbed", []))
+        done = None if final or job["expected"] == 1 else {self.frame_num(job, i) for i in range(job["done"])}
+        num = {fr: (self.frame_num(job, 0) if fr is None else fr) for fr in files}
+        todo = [fr for fr in files if num[fr] not in have and (done is None or num[fr] in done)]
+        if not todo:
+            return
+        todo.sort(key=lambda fr: num[fr], reverse=True)
+        newest = todo[0]
+        for fr in todo[:6]:
+            src = files[fr]
+            if fr is newest or fr == newest:  # 가장 최근 프레임은 큰 이미지도 (최근 완료 프레임 패널)
+                big = mu.make_thumbnail(src, DATA / "thumbs", max_side=1280)
+                if not big:
+                    continue
+                self.cloud.image(f"last:{job['id']}", big)
+                small = mu.make_thumbnail(big, DATA / "thumbs", max_side=480)
+            else:
+                small = mu.make_thumbnail(src, DATA / "thumbs", max_side=480)
+            if small:
+                self.cloud.image(f"thumb:{job['id']}:{num[fr]}", small, delete=True)
+                have.add(num[fr])
+        job["thumbed"] = sorted(have)[-20000:]
+        self.dirty = True
 
     # ------------------------------------------------------------ 이벤트
     def process_spool(self):
@@ -292,10 +307,8 @@ class Monitor:
         elif t == "frame":
             job = self.jobs.get(e.get("job"))
             if job:
-                before = job["done"]
                 self.progress(job, int(e.get("n", 0)), time.time())
-                if job["done"] > before:
-                    self.upload_frame_images(job, before + 1, job["done"])
+                job["_thumb_scan"] = 0  # 다음 점검 때 바로 썸네일 확인
         elif t == "end":
             self.on_end(e)
         elif t == "ae_request":
@@ -458,6 +471,10 @@ class Monitor:
         self.proc_missing.pop(job["id"], None)
         self.history = (self.history + [job])[-20:]
         self.dirty = True
+        try:
+            self.scan_thumbs(job, final=True)
+        except Exception:
+            log.exception("썸네일 처리 오류")
         self.push(job)
         dur = now - job["started"]
         log.info("렌더 종료: %s → %s (%s)", self.scene(job), result, mu.fmt_dur(dur))
@@ -466,11 +483,11 @@ class Monitor:
         if result == "ok" and dur < self.alerts["min_render_minutes"] * 60 and not job["start_notified"]:
             return  # 짧은 테스트 렌더는 조용히 넘어감
         image = None
-        src = thumb if thumb and os.path.exists(thumb) else mu.newest_image(job["outputs"], job["started"] - 5)
+        src = self.latest_output(job)  # 실제 저장된 마지막 프레임 (Max 프레임 버퍼 캡처는 V-Ray 사용 시 틀릴 수 있음)
+        if not src and thumb and os.path.exists(thumb):
+            src = thumb
         if src:
             image = mu.make_thumbnail(src, DATA / "thumbs")
-            if image:
-                self.cloud.image(f"last:{job['id']}", image)
         level = {"ok": "ok", "partial": "warn", "stopped": "warn"}.get(result, "error")
         self.send(self.msg_end(job, result, dur), image, level=level, job=job, kind=result)
 
@@ -555,6 +572,14 @@ class Monitor:
             self._last_disk = now
             self.check_disk(now)
 
+        for job in list(self.jobs.values()):
+            if now - job.get("_thumb_scan", 0) >= 5:
+                job["_thumb_scan"] = now
+                try:
+                    self.scan_thumbs(job)
+                except Exception:
+                    log.exception("썸네일 처리 오류")
+
         if now - self._last_stage >= 5:
             self._last_stage = now
             for job in self.jobs.values():
@@ -571,7 +596,9 @@ class Monitor:
                     if t:
                         self.cloud.image(f"last:{job['id']}", t)
 
-        self.cloud.periodic({app: pw.alive for app, pw in self.procs.items()}, self._force_shot)
+        max_rendering = any(j["app"] == "max" for j in self.jobs.values())
+        render_pids = list(self.procs["max"].procs) if max_rendering and "max" in self.procs else None
+        self.cloud.periodic({app: pw.alive for app, pw in self.procs.items()}, self._force_shot, render_pids)
         self._force_shot = False
 
     def check_disk(self, now):
@@ -608,7 +635,7 @@ class Monitor:
             if c in ("/status", "status", "상태", "/상태", "렌더"):
                 img = None
                 for job in self.jobs.values():
-                    src = mu.newest_image(job["outputs"], job["started"] - 5)
+                    src = self.latest_output(job)
                     if src:
                         img = mu.make_thumbnail(src, DATA / "thumbs")
                         break

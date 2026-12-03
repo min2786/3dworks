@@ -110,17 +110,15 @@ fn SIDRN_frameThumb n = (
 fn SIDRN_onPostFrame = (
 	if SIDRN_jobId != "" do (
 		SIDRN_frames += 1
-		SIDRN_frameThumb SIDRN_frames
 		SIDRN_write ("{\"type\":\"frame\",\"job\":" + (SIDRN_q SIDRN_jobId) + ",\"n\":" + (SIDRN_frames as string) + "}")
 	)
 )
 
 fn SIDRN_onPostRender = (
 	if SIDRN_jobId != "" do (
-		local thumb = SIDRN_snapshot()
-		local j = "{\"type\":\"end\",\"job\":" + (SIDRN_q SIDRN_jobId) + ",\"frames\":" + (SIDRN_frames as string)
-		if thumb != undefined do j += ",\"thumb\":" + (SIDRN_q thumb)
-		j += "}"
+		-- 썸네일은 에이전트가 실제 저장된 출력 파일로 만든다
+		-- (V-Ray 프레임 버퍼를 쓰면 getLastRenderedImage 가 이전 이미지를 돌려줄 수 있음)
+		local j = "{\"type\":\"end\",\"job\":" + (SIDRN_q SIDRN_jobId) + ",\"frames\":" + (SIDRN_frames as string) + "}"
 		SIDRN_write j
 		SIDRN_jobId = ""
 	)

@@ -249,8 +249,8 @@ async function webApi(req, env, url) {
     if (!j) return J({ error: "렌더 기록을 찾을 수 없어요" }, 404);
     const pc = await DB.prepare("SELECT * FROM pcs WHERE id = ?").bind(j.pc_id).first();
     const events = (await DB.prepare("SELECT * FROM events WHERE job_id = ? ORDER BY ts").bind(j.id).all()).results;
-    const thumbs = (await DB.prepare("SELECT key FROM images WHERE key LIKE ?").bind(`thumb:${j.id}:%`).all()).results
-      .map((r) => Number(r.key.split(":").pop()));
+    const thumbs = (await DB.prepare("SELECT key, ts FROM images WHERE key LIKE ?").bind(`thumb:${j.id}:%`).all()).results
+      .map((r) => [Number(r.key.split(":").pop()), r.ts]);
     const last = await DB.prepare("SELECT ts FROM images WHERE key = ?").bind(`last:${j.id}`).first();
     return J({ now: nowS(), job: jobOut(j, true), pc: pc ? pcOut(pc) : null, events, thumbs, last_ts: last ? last.ts : null });
   }

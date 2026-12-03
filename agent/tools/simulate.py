@@ -51,10 +51,12 @@ def main():
             print("멈춤 시뮬레이션: 종료 이벤트 없이 끝냄")
             return
         time.sleep(a.delay)
+        fr = a.start + i * a.nth
         img = Image.new("RGB", (640, 360), (40 + (i * 23) % 180, 60 + (i * 11) % 120, 150))
-        img.save(out / f"{out.name}_{i:04d}.png")
+        from PIL import ImageDraw
+        ImageDraw.Draw(img).text((20, 20), f"FRAME {fr}", fill=(255, 255, 255))
+        img.save(out / f"{out.name}_{fr:04d}.png")
         n += 1
-        img.resize((480, 270)).save(spool / f"thumb_{job}_{n}.jpg")  # 3ds Max 스크립트와 같은 썸네일
         write(spool, {"type": "frame", "job": job, "n": n})
         print(f"프레임 {n}/{a.frames}")
     write(spool, {"type": "end", "job": job, "frames": n})

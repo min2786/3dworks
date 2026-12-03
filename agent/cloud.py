@@ -39,6 +39,8 @@ class Cloud:
         c = cfg.get("cloud", {})
         self.data_dir = Path(data_dir)
         self.shot_minutes = float(c.get("screenshot_minutes", 5))
+        self.render_shot_seconds = float(c.get("render_window_seconds", 60))  # 렌더 중 렌더 창 캡처 간격
+        self.shot_kind = None
         cred = {}
         f = self.data_dir / "cloud.json"
         if f.exists():
@@ -90,33 +92,52 @@ class Cloud:
         return f"{self.url}/#/job/{self.pc_id}.{job_id}" if self.enabled else ""
 
     # -------------------------------------------------------- 주기 작업 (메인 루프에서 호출)
-    def periodic(self, apps_alive, force_shot=False):
+    def periodic(self, apps_alive, force_shot=False, render_pids=None):
         if not self.enabled:
             return
         now = time.time()
         if now - self._last_info >= 30:
             self._last_info = now
             info = system_info(apps_alive)
+            info["shot_kind"] = self.shot_kind
             with self.lock:
                 self.info = info
             self.wake.set()
-        if self.shot_minutes > 0 and (force_shot or now - self._last_shot >= self.shot_minutes * 60):
+        rendering = bool(render_pids) and self.render_shot_seconds > 0
+        interval = self.render_shot_seconds if rendering else self.shot_minutes * 60
+        if (rendering or self.shot_minutes > 0) and (force_shot or now - self._last_shot >= interval):
             self._last_shot = now
-            self.screenshot(force_shot)
+            self.screenshot(force_shot, render_pids if rendering else None)
 
-    def screenshot(self, force=False):
+    def screenshot(self, force=False, render_pids=None):
+        """렌더 중이면 렌더 창(프레임 버퍼 + 진행 창)만, 아니면 전체 화면."""
         if sys.platform != "win32":
             return
-        try:
-            from PIL import ImageGrab
-            im = ImageGrab.grab(all_screens=True).convert("RGB")
-        except Exception as e:  # 화면 잠금, 원격 세션 끊김 등
-            log.debug("스크린샷 실패: %s", e)
-            return
+        im, kind = None, "desktop"
+        if render_pids:
+            try:
+                import winshot
+                im = winshot.render_windows_shot(render_pids)
+                if im is not None:
+                    kind = "render"
+            except Exception as e:
+                log.debug("렌더 창 캡처 실패: %s", e)
+        if im is None:
+            if self.shot_minutes <= 0:
+                return  # 전체 화면 캡처는 꺼 둠
+            try:
+                from PIL import ImageGrab
+                im = ImageGrab.grab(all_screens=True).convert("RGB")
+            except Exception as e:  # 화면 잠금, 원격 세션 끊김 등
+                log.debug("스크린샷 실패: %s", e)
+                return
         sig = list(im.resize((32, 18)).convert("L").getdata())
         changed = self._shot_sig is None or sum(abs(a - b) for a, b in zip(sig, self._shot_sig)) > 300
-        if not changed and not force and time.time() - getattr(self, "_shot_sent", 0) < 1800:
+        if not changed and not force and kind == self.shot_kind and time.time() - getattr(self, "_shot_sent", 0) < 1800:
             return
+        if kind != self.shot_kind:
+            self.shot_kind = kind
+            self._last_info = 0  # 다음 하트비트에 캡처 종류 반영
         self._shot_sig = sig
         self._shot_sent = time.time()
         im.thumbnail((1600, 1600))

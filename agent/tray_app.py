@@ -334,7 +334,10 @@ def main():
         mods = ["PIL", "psutil", "requests"]
         if sys.platform == "win32":
             import pystray  # noqa: F401
+            import winshot  # noqa: F401
             mods.append("pystray")
+        import Imath, numpy, OpenEXR  # noqa: F401,E401
+        mods.append("OpenEXR")
         res = scripts_installer.resource_dir()
         ok = all((res / p).exists() for p in ("max/SID_RenderNotify.ms", "max/SID_Output.ms",
                                               "ae/SID_Render_AE.jsx", "assets/tray.png"))
