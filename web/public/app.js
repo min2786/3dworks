@@ -34,6 +34,26 @@ function stamp(ts) { const d = new Date(ts * 1000); return `${pad(d.getMonth() +
 const base = (p) => String(p || "").split(/[\\/]/).pop();
 const dir = (p) => String(p || "").replace(/[\\/][^\\/]*$/, "");
 
+// ------------------------------------------------------------------ 에이전트 최신 버전 (GitHub 릴리스)
+let LATEST = null;
+const vt = (v) => (String(v || "").match(/\d+/g) || []).slice(0, 3).map(Number);
+function isNewer(a, b) { const x = vt(a), y = vt(b); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; }
+fetch("https://api.github.com/repos/min2786/3dworks/releases?per_page=20")
+  .then((r) => r.json())
+  .then((list) => {
+    for (const r of Array.isArray(list) ? list : []) {
+      if (r.draft || r.prerelease || !String(r.tag_name).startsWith("agent-v")) continue;
+      const v = r.tag_name.slice(7);
+      if (!LATEST || isNewer(v, LATEST.v)) LATEST = { v, url: r.html_url };
+    }
+  }).catch(() => {});
+function versionChip(info) {
+  if (!info || !info.agent) return "";
+  const old = LATEST && isNewer(LATEST.v, info.agent);
+  return old ? `<a class="chip warn cut" href="${esc(LATEST.url)}" target="_blank" rel="noopener" title="PC 앱이 자동으로 업데이트돼요 (설정에 따라)">v${esc(info.agent)} → v${esc(LATEST.v)} 업데이트 가능</a>`
+    : `<span class="chip cut">v${esc(info.agent)}</span>`;
+}
+
 // ------------------------------------------------------------------ API
 async function api(path, opts = {}) {
   const r = await fetch(path, {
@@ -218,7 +238,7 @@ function pcCard(pc) {
       ${pc.shot_ts ? `<span class="age">화면 ${ago(pc.shot_ts)}</span>` : ""}
     </div>
     <div class="pc-body">
-      <div class="pc-name"><b>${esc(pc.name)}</b>${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}</div>
+      <div class="pc-name"><b>${esc(pc.name)}</b><span style="display:flex;gap:6px">${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}${LATEST && info.agent && isNewer(LATEST.v, info.agent) ? versionChip(info) : ""}</span></div>
       ${body}
     </div>
     <div class="pc-foot"><span class="dim">${cpu}${ram}</span>
@@ -324,7 +344,7 @@ function sysCard(info) {
   h += `<dl class="kv" style="margin-top:14px">
     <dt>3ds Max</dt><dd>${apps.max ? `<span class="chip ok cut">실행 중</span>` : `<span class="chip cut">꺼짐</span>`}</dd>
     <dt>After Effects</dt><dd>${apps.ae ? `<span class="chip ok cut">실행 중</span>` : `<span class="chip cut">꺼짐</span>`}</dd>
-    ${info.agent ? `<dt>에이전트</dt><dd class="num">${esc(info.agent)}</dd>` : ""}</dl>`;
+    ${info.agent ? `<dt>PC 앱 버전</dt><dd>${versionChip(info)}</dd>` : ""}</dl>`;
   return h;
 }
 

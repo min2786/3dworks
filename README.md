@@ -4,11 +4,13 @@
 
 | 폴더 | 내용 | 단계 |
 |---|---|---|
-| `agent/` | 윈도우 PC 에이전트, 3ds Max·AE 연동 스크립트, SID 출력 패널 | 1-A ✅ |
+| `agent/` | 윈도우 PC 앱(트레이·설정·자동 업데이트), 3ds Max·AE 연동 스크립트, SID 출력 패널 | 1-A ✅ |
+| `installer/` | Inno Setup 설치 파일 스크립트 | |
+| `.github/workflows/` | 윈도우 설치 파일 자동 빌드·릴리스 (`agent/version.py` 를 올리면 새 릴리스) | |
 | `web/` | Cloudflare Worker `3dworks` 웹 대시보드 (PC 목록, 프레임 그리드, 리포트) | 1-B ✅ |
 | `brand/` | SID 로고, 마크, 디자인 토큰 | |
 
-설치와 사용법은 [agent/README.md](agent/README.md) 를 보세요.
+설치: [Releases](https://github.com/min2786/3dworks/releases) 에서 `SIDRenderMonitor-Setup.exe` · 사용법: [agent/README.md](agent/README.md)
 
 ## 로드맵
 - **1-A** 에이전트 + 텔레그램 알림 (시작·진행·완료·취소·크래시·멈춤·디스크), SID 출력 패널, AE 백그라운드 렌더

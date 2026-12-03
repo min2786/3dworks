@@ -1,0 +1,78 @@
+name: 에이전트 윈도우 빌드
+
+on:
+  push:
+    branches: [main]
+    paths: ["agent/**", "installer/**", ".github/workflows/agent-windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 버전 읽기
+        id: ver
+        run: |
+          $v = (Select-String -Path agent/version.py -Pattern 'VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "버전: $v"
+
+      - name: 패키지 설치
+        run: pip install -r agent/requirements.txt pyinstaller
+
+      - name: exe 빌드 (PyInstaller)
+        working-directory: agent
+        run: >
+          pyinstaller --noconfirm --windowed --name SIDRenderMonitor --icon assets/sid.ico
+          --add-data "max;max" --add-data "ae;ae" --add-data "assets;assets" --add-data "config.example.toml;."
+          --hidden-import pystray._win32 --hidden-import settings_gui
+          --distpath ../dist --workpath ../build tray_app.py
+
+      - name: 실행 점검
+        run: |
+          $out = "$env:RUNNER_TEMP\selftest.txt"
+          Start-Process -Wait -FilePath dist/SIDRenderMonitor/SIDRenderMonitor.exe -ArgumentList "--selftest", $out
+          $r = Get-Content $out
+          "점검 결과: $r"
+          if (-not ($r -like "OK*")) { throw "selftest 실패" }
+
+      - name: 설치 파일 (Inno Setup)
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc installer/SIDRenderMonitor.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 실패" }
+          $h = (Get-FileHash dist-installer/SIDRenderMonitor-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  SIDRenderMonitor-Setup.exe" | Out-File -Encoding ascii dist-installer/SIDRenderMonitor-Setup.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SIDRenderMonitor-Setup-${{ steps.ver.outputs.version }}
+          path: dist-installer/*
+
+      - name: 릴리스 (새 버전일 때만)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $tag = "agent-v$env:VER"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { "이미 릴리스된 버전: $tag (version.py 를 올리면 새로 릴리스됨)"; exit 0 }
+          python agent/tools/release_notes.py $env:VER > notes.md
+          gh release create $tag dist-installer/SIDRenderMonitor-Setup.exe dist-installer/SIDRenderMonitor-Setup.exe.sha256 `
+            --title "SID 렌더 모니터 $env:VER" --notes-file notes.md --target $env:GITHUB_SHA
+          exit 0

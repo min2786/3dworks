@@ -27,8 +27,14 @@ if sys.version_info < (3, 11):
     sys.exit("Python 3.11 이상이 필요합니다.")
 import tomllib  # noqa: E402
 
-BASE = Path(__file__).resolve().parent
-DATA = BASE / "data"
+BASE = Path(__file__).resolve().parent          # 코드·리소스 위치
+if getattr(sys, "frozen", False):               # 설치형 윈도우 앱(PyInstaller)으로 실행 중
+    BASE = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "SID Render Monitor"
+else:
+    APP_DIR = Path(os.environ.get("SIDRM_HOME", str(BASE)))
+DATA = APP_DIR / "data"
+SETTINGS_FILE = APP_DIR / "settings.json"       # 설정 창에서 저장하는 값 (config.toml 보다 우선)
 sys.path.insert(0, str(BASE))
 
 import monitor_utils as mu  # noqa: E402
@@ -60,7 +66,7 @@ HELP = ("🤖 SID 렌더봇 명령어\n"
 
 
 def setup_logging():
-    DATA.mkdir(exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     root = logging.getLogger("sidrm")
     root.setLevel(logging.INFO)
@@ -73,9 +79,49 @@ def setup_logging():
         root.addHandler(sh)
 
 
+def read_settings():
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def write_settings(values):
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(values, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def apply_settings(cfg, st):
+    """설정 창 값(settings.json)을 config 위에 덮어쓴다."""
+    g = cfg.setdefault("general", {})
+    if st.get("pc_name"):
+        g["pc_name"] = st["pc_name"]
+    c = cfg.setdefault("cloud", {})
+    if st.get("cloud_url"):
+        c["url"] = st["cloud_url"]
+    if st.get("screenshot_minutes") is not None:
+        c["screenshot_minutes"] = st["screenshot_minutes"]
+    n = cfg.setdefault("notify", {})
+    enabled = list(n.get("enabled", []))
+    if st.get("telegram_token"):
+        n["telegram"] = {**n.get("telegram", {}), "bot_token": st["telegram_token"],
+                         "chat_id": st.get("telegram_chat", "")}
+        if "telegram" not in enabled:
+            enabled.append("telegram")
+    n["enabled"] = enabled
+    if st.get("gpu_render") is not None:
+        cfg.setdefault("apps", {}).setdefault("max", {})["cpu_idle_check"] = not st["gpu_render"]
+    return cfg
+
+
 def load_config(path):
-    with open(path, "rb") as f:
-        cfg = tomllib.load(f)
+    cfg = {}
+    if path and Path(path).exists():
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    apply_settings(cfg, read_settings())
     cfg["alerts"] = {**DEFAULT_ALERTS, **cfg.get("alerts", {})}
     apps = {k: dict(v) for k, v in DEFAULT_APPS.items()}
     for k, v in cfg.get("apps", {}).items():
@@ -133,7 +179,8 @@ class Monitor:
         log.info("SID Render Monitor 시작 (PC: %s, 이벤트 폴더: %s)", self.pc, self.spool)
         if not self.outbox.notifiers:
             log.warning("활성화된 알림 채널이 없습니다. config.toml 의 [notify] 를 확인하세요.")
-        while True:
+        self.stopped = False
+        while not self.stopped:
             try:
                 self.step()
             except KeyboardInterrupt:
@@ -141,6 +188,10 @@ class Monitor:
             except Exception:
                 log.exception("처리 중 오류")
             time.sleep(self.poll)
+
+    def stop(self):
+        self.stopped = True
+        self.cloud.stopped = True
 
     def step(self):
         self.process_spool()
@@ -666,14 +717,19 @@ class Monitor:
 
 
 # ---------------------------------------------------------------- 실행
-def single_instance():
-    """에이전트가 두 번 실행돼 알림이 중복되지 않도록 막는다."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", 47831))
-    except OSError:
-        return None
-    return s
+def single_instance(wait=0):
+    """에이전트가 두 번 실행돼 알림이 중복되지 않도록 막는다. wait 초 동안 다시 시도."""
+    end = time.time() + wait
+    while True:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 47831))
+            return s
+        except OSError:
+            s.close()
+            if time.time() >= end:
+                return None
+            time.sleep(0.5)
 
 
 def cmd_test(cfg):
@@ -692,7 +748,7 @@ def cmd_test(cfg):
 
 def main():
     ap = argparse.ArgumentParser(description="SID Render Monitor")
-    ap.add_argument("--config", default=str(BASE / "config.toml"))
+    ap.add_argument("--config", default=str(APP_DIR / "config.toml"))
     ap.add_argument("--test", action="store_true", help="알림 테스트")
     ap.add_argument("--find-chat", action="store_true", help="텔레그램 chat_id 찾기")
     ap.add_argument("--setup-kakao", action="store_true", help="카카오톡 나에게 보내기 연결")
@@ -700,11 +756,11 @@ def main():
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
-    if not cfg_path.exists():
+    if not cfg_path.exists() and not SETTINGS_FILE.exists():
         print(f"설정 파일이 없습니다: {cfg_path}\nconfig.example.toml 을 config.toml 로 복사한 뒤 값을 채워 주세요.")
         return 1
     cfg = load_config(cfg_path)
-    DATA.mkdir(exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
 
     if args.find_chat:
         from notifiers.telegram import find_chats

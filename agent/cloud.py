@@ -19,7 +19,7 @@ import requests
 import monitor_utils as mu
 
 log = logging.getLogger("sidrm.cloud")
-AGENT_VERSION = "1.1.0"
+from version import VERSION as AGENT_VERSION  # noqa: E402
 
 
 def pair(url, code, data_dir):
@@ -52,6 +52,7 @@ class Cloud:
         self.lock = threading.Lock()
         self.jobs, self.events, self.images, self.info = {}, [], {}, None
         self.wake = threading.Event()
+        self.stopped = False
         self._last_shot = 0.0
         self._shot_sig = None
         self._last_info = 0.0
@@ -126,7 +127,7 @@ class Cloud:
     # -------------------------------------------------------- 전송 스레드
     def _run(self):
         backoff = 2
-        while True:
+        while not self.stopped:
             self.wake.wait(timeout=5)
             self.wake.clear()
             with self.lock:
