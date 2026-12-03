@@ -97,3 +97,31 @@ def suspend(pids, on):
         except psutil.Error:
             pass
     return done > 0
+
+
+def dialog_state(pids):
+    """렌더 진행 창 버튼으로 일시정지 상태 확인: 'paused' | 'running' | None(창 없음)"""
+    if sys.platform != "win32":
+        return None
+    prog, _fb = render_windows(pids)
+    if not prog:
+        return None
+    texts = [txt.lower() for hwnd in prog for child, cls, txt in _children(hwnd) if "button" in cls.lower() and txt]
+    if any(t.startswith(k) for t in texts for k in LABELS["resume"]):
+        return "paused"
+    return "running"
+
+
+def user_input_age():
+    """마지막 마우스·키보드 입력 후 지난 초. 알 수 없으면 None."""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes as wt
+
+    class LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+    li = LASTINPUTINFO()
+    li.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(li)):
+        return None
+    return ((ctypes.windll.kernel32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000.0

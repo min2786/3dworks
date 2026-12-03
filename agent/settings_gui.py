@@ -59,6 +59,8 @@ class SettingsApp:
         s.map("Card.TRadiobutton", indicatorcolor=[("selected", LIME)], background=[("active", SURF)])
         s.configure("Lime.TButton", background=LIME, foreground="#1B1B1B", font=FONT_B, borderwidth=0, padding=(16, 7))
         s.map("Lime.TButton", background=[("active", "#C5E04A"), ("disabled", "#5A6420")])
+        s.configure("Lime.Horizontal.TProgressbar", troughcolor=SURF2, background=LIME, bordercolor=SURF2,
+                    lightcolor=LIME, darkcolor=LIME, thickness=10)
         s.configure("Ghost.TButton", background=SURF2, foreground=TEXT, borderwidth=0, padding=(12, 6))
         s.map("Ghost.TButton", background=[("active", "#3A3A3A")])
 
@@ -154,9 +156,19 @@ class SettingsApp:
             tk.Radiobutton(modes, text=txt, value=val, variable=self.v_mode,
                            **self.toggle_opts()).pack(side="left", padx=(0, 14))
         self.v_upd = tk.StringVar(value=f"현재 버전 v{VERSION}")
-        ttk.Button(f, text="업데이트 확인", style="Ghost.TButton",
-                   command=self.check_update).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
-        self.note(f, 3, self.v_upd)
+        ubtns = tk.Frame(f, bg=SURF)
+        ubtns.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        ttk.Button(ubtns, text="업데이트 확인", style="Ghost.TButton", command=self.check_update).pack(side="left")
+        self.btn_update = ttk.Button(ubtns, text="지금 업데이트", style="Lime.TButton", command=self.do_update,
+                                     state="disabled")
+        self.btn_update.pack(side="left", padx=(8, 0))
+        self.v_prog = tk.DoubleVar(value=0)
+        self.prog = ttk.Progressbar(f, variable=self.v_prog, maximum=100, style="Lime.Horizontal.TProgressbar")
+        self.prog.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 2))
+        self.prog.grid_remove()  # 내려받을 때만 보임
+        self.note(f, 4, self.v_upd)
+        self.update_info = None
+        self.root.after(400, lambda: self.check_update(silent=True))  # 창을 열면 바로 확인
 
         foot = tk.Frame(self.root, bg=BG)
         foot.pack(fill="x", padx=18, pady=(4, 16))
@@ -262,18 +274,62 @@ class SettingsApp:
             self.v_scripts.set(msg)
         self.bg(lambda: scripts_installer.install(), done)
 
-    def check_update(self):
-        self.v_upd.set("확인 중…")
+    def check_update(self, silent=False):
+        self.v_upd.set("업데이트 확인 중…")
 
         def done(info, err):
             if err:
-                self.v_upd.set(f"확인 실패: {err}")
+                self.v_upd.set(f"현재 버전 v{VERSION} · 확인 실패: {err}" if not silent else f"현재 버전 v{VERSION}")
             elif updater.is_newer(info):
-                self.v_upd.set(f"새 버전 v{info['version']} 이 있어요 (현재 v{VERSION}). "
-                               f"트레이 아이콘 메뉴의 '지금 업데이트'로 설치할 수 있어요.\n{updater.short_notes(info)}")
+                self.update_info = info
+                self.btn_update.configure(state="normal", text=f"v{info['version']}로 업데이트")
+                self.v_upd.set(f"새 버전 v{info['version']}이 있어요 (현재 v{VERSION}).\n{updater.short_notes(info)}")
             else:
+                self.btn_update.configure(state="disabled", text="지금 업데이트")
                 self.v_upd.set(f"최신 버전이에요 (v{VERSION}).")
         self.bg(updater.latest, done)
+
+    def rendering_now(self):
+        import json
+        try:
+            st = json.loads((agent.DATA / "state.json").read_text(encoding="utf-8"))
+            return bool(st.get("jobs"))
+        except Exception:
+            return False
+
+    def do_update(self):
+        from tkinter import messagebox
+        info = self.update_info
+        if not info:
+            return
+        if self.rendering_now() and not messagebox.askyesno(
+                "렌더 중", "지금 렌더가 진행 중이에요.\n업데이트하는 1~2분 동안 렌더 감시·알림이 잠시 멈춰요 "
+                         "(렌더 자체는 계속돼요).\n\n지금 업데이트할까요?", parent=self.root):
+            return
+        self.btn_update.configure(state="disabled")
+        self.prog.grid()
+        self.v_prog.set(0)
+        mb = info.get("size", 0) / 1024 / 1024
+
+        def progress(got, total):
+            pct = got * 100 / total if total else 0
+            self.root.after(0, lambda: (self.v_prog.set(pct), self.v_upd.set(
+                f"v{info['version']} 내려받는 중… {pct:.0f}% ({got / 1024 / 1024:.1f}/{mb:.1f}MB)")))
+
+        def done(path, err):
+            if err:
+                self.prog.grid_remove()
+                self.btn_update.configure(state="normal")
+                self.v_upd.set(f"업데이트 실패: {err}")
+                return
+            self.v_prog.set(100)
+            self.v_upd.set("설치하는 중… 잠시 후 SID 렌더 모니터가 다시 실행돼요.")
+            st = agent.read_settings()
+            st["updating_from"] = VERSION  # 다시 실행되면 '업데이트 완료' 알림
+            agent.write_settings(st)
+            updater.run_installer(path)
+            self.root.after(2500, self.root.destroy)
+        self.bg(lambda: updater.download(info, agent.DATA / "updates", progress), done)
 
 
 def main():

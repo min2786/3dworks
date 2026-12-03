@@ -418,3 +418,32 @@ def vray_stage(path, since):
             name = next((ko for key, ko in VRAY_STAGES if key in raw.lower()), raw)
             return {"text": name, "pct": min(100.0, float(m[2])), "ts": st.st_mtime}
     return None
+
+
+def log_tail(path, since, max_bytes=16384):
+    """로그 파일 끝부분 (렌더 시작 이후에 바뀐 경우만)."""
+    try:
+        st = os.stat(path)
+        if st.st_mtime < since:
+            return ""
+        with open(path, "rb") as f:
+            f.seek(max(0, st.st_size - max_bytes))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+_ABORT = re.compile(r"abort|cancel|stopped by (the )?user|interrupted by user", re.I)
+_ERROR = re.compile(r"\berror\b|out of memory|exception|failed", re.I)
+
+
+def vray_end_reason(path, since, lines=40):
+    """V-Ray 로그로 렌더가 끝난 이유 추정: ('user'|'error'|None, 근거 줄)"""
+    tail = log_tail(path, since).splitlines()[-lines:]
+    err = next((ln.strip() for ln in reversed(tail) if _ERROR.search(ln)), None)
+    abort = next((ln.strip() for ln in reversed(tail) if _ABORT.search(ln)), None)
+    if abort and not err:
+        return "user", abort
+    if err:
+        return "error", err
+    return None, ""

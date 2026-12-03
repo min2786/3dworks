@@ -94,6 +94,7 @@ class TrayApp:
         self._last_check = 0.0
         self._notified_version = None
         self._idle_since = None
+        self._shown = (None, None, None)  # (아이콘 상태, 툴팁, 업데이트 여부) — 바뀔 때만 갱신
         from PIL import Image
         self.base_img = Image.open(scripts_installer.resource_dir() / "assets" / "tray.png").convert("RGBA")
         self._imgs = {}
@@ -183,6 +184,7 @@ class TrayApp:
 
     def toggle_autostart(self, *_):
         set_autostart(not autostart_enabled())
+        self.icon.update_menu()  # 체크 표시 갱신 (메뉴가 닫힌 뒤 호출됨)
 
     def check_update_manual(self, *_):
         threading.Thread(target=lambda: self.check_update(manual=True), daemon=True).start()
@@ -276,9 +278,16 @@ class TrayApp:
                 if self.signature() != self.watch_sig:
                     self.restart_monitor()
                 state, txt = self.state()
-                self.icon.icon = self.image(state)
-                self.icon.title = f"SID 렌더 모니터 v{VERSION}\n{txt}"[:127]
-                self.icon.update_menu()
+                title = f"SID 렌더 모니터 v{VERSION}\n{txt}"[:127]
+                has_update = bool(self.update_info)
+                old_state, old_title, old_upd = self._shown
+                if state != old_state:
+                    self.icon.icon = self.image(state)
+                if title != old_title:
+                    self.icon.title = title
+                if has_update != old_upd:  # 메뉴는 '지금 업데이트' 항목이 생길 때만 다시 만든다 (열린 메뉴가 멈추지 않도록)
+                    self.icon.update_menu()
+                self._shown = (state, title, has_update)
                 if time.time() - self._last_check >= CHECK_EVERY:
                     self.check_update()
                 if self.update_note == "pending" and self.update_info and not self.installing:
@@ -296,16 +305,13 @@ class TrayApp:
     def run(self):
         import pystray
         from pystray import Menu, MenuItem as Item
+        # 상태(렌더 진행률)는 메뉴가 아니라 아이콘 위에 마우스를 올리면 나오는 툴팁에 표시한다
         menu = Menu(
-            Item(self.status_text, None, enabled=False),
-            Menu.SEPARATOR,
-            Item("웹 대시보드 열기", self.open_dashboard, default=True),
+            Item("웹 대시보드 열기", self.open_dashboard, default=True),  # 아이콘 한 번 클릭
             Item("설정…", self.open_settings),
-            Item("3ds Max·AE 스크립트 설치", self.install_scripts),
-            Menu.SEPARATOR,
-            Item(lambda i: f"지금 업데이트 (v{self.update_info['version']})" if self.update_info else "",
+            Item(lambda i: f"지금 업데이트 (v{self.update_info['version']})" if self.update_info else "업데이트",
                  self.update_now, visible=lambda i: bool(self.update_info)),
-            Item("업데이트 확인", self.check_update_manual),
+            Menu.SEPARATOR,
             Item("로그 폴더 열기", self.open_logs),
             Item("Windows 시작 시 자동 실행", self.toggle_autostart, checked=lambda i: autostart_enabled()),
             Menu.SEPARATOR,

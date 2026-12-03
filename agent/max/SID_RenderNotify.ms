@@ -132,12 +132,23 @@ fn SIDRN_cmdResult id ok msg = (
 	SIDRN_write ("{\"type\":\"cmd_result\",\"id\":" + id + ",\"ok\":" + (if ok then "true" else "false") + ",\"message\":" + (SIDRN_q msg) + "}")
 )
 
+fn SIDRN_existing = (
+	-- 지금 렌더 설정의 출력 경로에 이미 있는 파일 (렌더 엘리먼트 포함)
+	local found = #()
+	for o in SIDRN_outputs() do (
+		local pat = (getFilenamePath o) + (getFilenameFile o) + "*" + (getFilenameType o)
+		join found (getFiles pat)
+	)
+	found
+)
+
 fn SIDRN_runCommand f = (
 	local lines = (dotNetClass "System.IO.File").ReadAllLines f ((dotNetClass "System.Text.Encoding").UTF8)
 	deleteFile f
 	local id = "0"
 	local act = ""
 	local scene = ""
+	local exists = ""
 	for ln in lines do (
 		local i = findString ln "="
 		if i != undefined do (
@@ -147,6 +158,7 @@ fn SIDRN_runCommand f = (
 				"id": id = v
 				"action": act = v
 				"scene": scene = v
+				"exists": exists = v
 			)
 		)
 	)
@@ -154,14 +166,39 @@ fn SIDRN_runCommand f = (
 		SIDRN_cmdResult id false "이미 렌더 중이에요"
 	) else if act == "continue" and scene != "" and (toLower (maxFilePath + maxFileName)) != (toLower scene) then (
 		SIDRN_cmdResult id false ("지금 열린 씬이 달라요 (열린 씬: " + (if maxFileName == "" then "저장 안 됨" else maxFileName) + ")")
+	) else if act == "render" and exists == "" and (SIDRN_existing()).count > 0 then (
+		-- 출력 폴더에 기존 파일이 있으면 바로 렌더하지 않고 웹에서 선택하게 한다 (덮어쓰기 확인창에 막히지 않도록)
+		local outs = SIDRN_outputs()
+		SIDRN_cmdResult id false ("EXISTS:" + ((SIDRN_existing()).count as string) + ":" + (getFilenamePath outs[1]))
 	) else if act == "render" or act == "continue" then (
 		local oldSkip = undefined
-		if act == "continue" do (
+		local oldSilent = undefined
+		if act == "continue" or exists == "skip" do (
 			try (oldSkip = skipRenderedFrames; skipRenderedFrames = true) catch ()
 		)
-		SIDRN_cmdResult id true (if act == "continue" then "이미 저장된 프레임은 건너뛰고 이어서 렌더를 시작했어요" else "열린 씬의 렌더를 시작했어요")
+		if exists == "backup" do (
+			-- 기존 파일을 같은 폴더의 _이전_날짜시간 폴더로 옮긴다
+			local stamp = ((dotNetClass "System.DateTime").Now).ToString "yyyyMMdd_HHmmss"
+			for f in SIDRN_existing() do (
+				local bdir = (getFilenamePath f) + "_이전_" + stamp + "\\"
+				makeDir bdir all:true
+				try ((dotNetClass "System.IO.File").Move f (bdir + (filenameFromPath f))) catch ()
+			)
+		)
+		if exists == "overwrite" do (
+			try (oldSilent = GetQuietMode(); SetQuietMode true) catch ()  -- 덮어쓰기 확인창 없이 진행
+		)
+		local msg = case of (
+			(act == "continue"): "이미 저장된 프레임은 건너뛰고 이어서 렌더를 시작했어요"
+			(exists == "backup"): "기존 파일을 _이전_ 폴더로 옮기고 렌더를 시작했어요"
+			(exists == "skip"): "기존 프레임은 건너뛰고 렌더를 시작했어요"
+			(exists == "overwrite"): "기존 파일을 덮어쓰며 렌더를 시작했어요"
+			default: "열린 씬의 렌더를 시작했어요"
+		)
+		SIDRN_cmdResult id true msg
 		try (max quick render) catch (format "SID Render Monitor: 렌더 시작 오류 %\n" (getCurrentException()))
 		if oldSkip != undefined do (try (skipRenderedFrames = oldSkip) catch ())
+		if oldSilent != undefined do (try (SetQuietMode oldSilent) catch ())
 	) else (
 		SIDRN_cmdResult id false ("알 수 없는 명령: " + act)
 	)

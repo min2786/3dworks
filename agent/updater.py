@@ -52,7 +52,8 @@ def short_notes(info, lines=5):
     return "\n".join(f"- {ln}" for ln in out[:lines])
 
 
-def download(info, dest_dir):
+def download(info, dest_dir, progress=None):
+    """progress(받은 바이트, 전체 바이트) 를 주기적으로 호출한다."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"SIDRenderMonitor-Setup-{info['version']}.exe"
@@ -60,10 +61,15 @@ def download(info, dest_dir):
     tmp = dest.with_suffix(".part")
     with requests.get(info["url"], stream=True, timeout=60) as r:
         r.raise_for_status()
+        total = int(r.headers.get("content-length") or info.get("size") or 0)
+        got = 0
         with open(tmp, "wb") as f:
             for chunk in r.iter_content(1 << 16):
                 f.write(chunk)
                 h.update(chunk)
+                got += len(chunk)
+                if progress:
+                    progress(got, total)
     if info.get("size") and tmp.stat().st_size != info["size"]:
         tmp.unlink(missing_ok=True)
         raise RuntimeError("내려받은 파일 크기가 맞지 않아요")

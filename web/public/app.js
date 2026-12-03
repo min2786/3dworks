@@ -143,6 +143,24 @@ document.addEventListener("click", (e) => {
   if (z) { e.preventDefault(); lightbox(z.dataset.zoom, z.dataset.cap); }
 });
 
+// ------------------------------------------------------------------ 페이지 나누기 (8개씩)
+const PAGE = {};
+function pager(key, d) {
+  const pages = Math.max(1, Math.ceil((d.total || 0) / (d.per || 8)));
+  if (pages <= 1) return "";
+  const p = d.page || 0;
+  return `<div class="pager">
+    <button class="btn ghost small" data-page-key="${key}" data-page="${p - 1}" ${p <= 0 ? "disabled" : ""}>‹ 이전</button>
+    <span class="num dim">${p + 1} / ${pages}</span>
+    <button class="btn ghost small" data-page-key="${key}" data-page="${p + 1}" ${p >= pages - 1 ? "disabled" : ""}>다음 ›</button></div>`;
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-page-key]");
+  if (!b || b.disabled) return;
+  PAGE[b.dataset.pageKey] = Math.max(0, Number(b.dataset.page));
+  tick();
+});
+
 // ------------------------------------------------------------------ 원격 제어 버튼
 const CONFIRM = {
   stop: "렌더를 종료할까요?\n지금까지 저장된 프레임은 그대로 남아요.",
@@ -169,17 +187,37 @@ function cmdStatus(cmds, jobId) {
   const map = { pending: ["⏳", "PC에 전달하는 중…", ""], sent: ["⏳", "PC가 처리하는 중…", ""],
     done: ["✅", c.result || "완료", "ok"], failed: ["❌", c.result || "실패", "error"],
     expired: ["⌛", "PC가 응답하지 않아 취소됐어요", "error"] };
+  if (c.status === "needs_choice") {
+    let info = {};
+    try { info = JSON.parse(c.result || "{}"); } catch {}
+    const a = (pol) => `data-cmd="start" data-pc="${esc(c.pc_id || "")}" data-args='${JSON.stringify({ exists: pol })}'`;
+    return `<div class="choice cut">
+      <div><b>⚠️ 출력 폴더에 기존 렌더 파일이 ${info.count || ""}개 있어요.</b>
+        <div class="dim" style="font-size:12px;word-break:break-all">${esc(info.dir || "")}</div>
+        <div class="dim" style="font-size:12px">어떻게 할까요?</div></div>
+      <div class="controls">
+        <button class="btn" ${a("backup")}>백업 후 새로 렌더</button>
+        <button class="btn ghost" ${a("skip")}>기존 프레임 건너뛰기</button>
+        <button class="btn ghost" ${a("overwrite")}>덮어쓰기</button>
+        <button class="btn ghost" data-cancel-cmd="${c.id}">취소</button>
+      </div></div>`;
+  }
+  if (c.status === "cancelled") return "";
   const [icon, text, cls] = map[c.status] || ["", c.status, ""];
   return `<div class="cmdline ${cls} cut">${icon} 원격 ${esc(c.label)} · ${esc(text)}</div>`;
 }
 document.addEventListener("click", async (e) => {
+  const cc = e.target.closest("[data-cancel-cmd]");
+  if (cc) { await api(`/api/commands/${cc.dataset.cancelCmd}/cancel`, { method: "POST" }); tick(); return; }
   const b = e.target.closest("[data-cmd]");
   if (!b) return;
   const action = b.dataset.cmd;
-  if (CONFIRM[action] && !confirm(CONFIRM[action])) return;
+  const args = b.dataset.args ? JSON.parse(b.dataset.args) : null;
+  if (!args && CONFIRM[action] && !confirm(CONFIRM[action])) return;
+  if (args && args.exists === "overwrite" && !confirm("기존 렌더 파일을 덮어쓸까요? 되돌릴 수 없어요.")) return;
   b.disabled = true;
   try {
-    await api(`/api/pcs/${b.dataset.pc}/commands`, { method: "POST", body: { action, job_id: b.dataset.job || null } });
+    await api(`/api/pcs/${b.dataset.pc}/commands`, { method: "POST", body: { action, job_id: b.dataset.job || null, args } });
     tick();
   } catch (err) {
     if (err.message !== "login") alert(err.message);
@@ -223,6 +261,7 @@ async function tick() {
   timer = setTimeout(tick, document.hidden ? 30000 : 5000);
 }
 function route() {
+  for (const k in PAGE) delete PAGE[k];
   const h = location.hash || "#/";
   let m;
   if ((m = h.match(/^#\/pc\/(\w+)/))) { viewKey = h; view = (() => { let first = true; return async () => { await pcView(m[1], first); first = false; }; })(); }
@@ -237,7 +276,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && vi
 
 // ------------------------------------------------------------------ 전체 현황
 async function overview() {
-  const d = await api("/api/overview");
+  const [d, ev] = await Promise.all([api("/api/overview"), api(`/api/events?page=${PAGE.ov_ev || 0}`)]);
   const online = d.pcs.filter((p) => p.online).length;
   const running = d.pcs.reduce((n, p) => n + p.active.length, 0);
   const probs = d.pcs.reduce((n, p) => n + p.problems24h, 0);
@@ -251,7 +290,7 @@ async function overview() {
       <div class="pc add cut" id="addPc"><span class="plus">+</span><b>PC 추가</b><span class="faint" style="font-size:13px">렌더·작업 PC를 연결해요</span></div>
     </div>
     <div class="section-title"><h2>최근 기록</h2></div>
-    <div class="card cut">${timeline(d.events, d.pcs)}</div>`;
+    <div class="card cut">${timeline(ev.events, d.pcs)}${pager("ov_ev", ev)}</div>`;
   $("#addPc").addEventListener("click", openAddPc);
 }
 
@@ -325,7 +364,8 @@ function openAddPc() {
 
 // ------------------------------------------------------------------ PC 상세
 async function pcView(id, first) {
-  const d = await api(`/api/pcs/${id}`);
+  const [d, pj, pe] = await Promise.all([api(`/api/pcs/${id}`), api(`/api/pcs/${id}/jobs?page=${PAGE.pc_jobs || 0}`),
+    api(`/api/events?pc=${id}&page=${PAGE.pc_ev || 0}`)]);
   const pc = d.pc, info = pc.info || {};
   if (first) {
     main.innerHTML = `
@@ -379,8 +419,8 @@ async function pcView(id, first) {
       <div class="bar big ${barClass(j)}"><i style="width:${pct(j) ?? 0}%"></i></div>
       <div class="meta">${progressText(j)}</div>
       ${j.warned ? `<div class="alert cut">⚠️ ${warnText(j.warned)}</div>` : ""}</a>`).join("");
-  $("#pcJobs").innerHTML = jobsTable(d.jobs);
-  $("#pcEvents").innerHTML = timeline(d.events);
+  $("#pcJobs").innerHTML = jobsTable(pj.jobs) + pager("pc_jobs", pj);
+  $("#pcEvents").innerHTML = timeline(pe.events) + pager("pc_ev", pe);
 }
 
 function sysCard(info) {
@@ -500,7 +540,7 @@ async function jobView(id) {
       <div><h1>${esc(sceneName(j))}</h1>
         <div class="chips">${statusChip(j, pc.online !== false)}<span class="chip cut">${APP[j.app] || esc(j.app)}</span>
           ${j.renderer ? `<span class="chip cut">${esc(j.renderer)}</span>` : ""}<span class="chip cut">${esc(pc.name || "")}</span></div></div>
-      <div class="no-print controls">${jobControls(j, pc)}${remoteBtn(pc, false)}${!active ? `<button class="btn ghost" onclick="window.print()">리포트 인쇄 / PDF</button>` : ""}</div>
+      <div class="no-print controls job-controls">${jobControls(j, pc)}${remoteBtn(pc, false)}${!active ? `<button class="btn ghost" onclick="window.print()">리포트 인쇄 / PDF</button>` : ""}</div>
     </div>
     ${cmdStatus(d.commands, j.id)}
     <div class="hero">

@@ -118,6 +118,12 @@ async function agentApi(req, env, url) {
     for (const r of body.cmd_results || []) {
       const cmd = await env.DB.prepare("SELECT * FROM commands WHERE id = ? AND pc_id = ?").bind(r.id, pc.id).first();
       if (!cmd) continue;
+      const ex = String(r.message || "").match(/^EXISTS:(\d+):(.*)$/);
+      if (ex) {  // 출력 폴더에 기존 파일이 있음 → 웹에서 덮어쓰기/백업/이어서/취소 선택
+        stmts.push(env.DB.prepare("UPDATE commands SET status = 'needs_choice', result = ?, done_at = ? WHERE id = ?")
+          .bind(JSON.stringify({ count: Number(ex[1]), dir: ex[2] }), t, cmd.id));
+        continue;
+      }
       stmts.push(env.DB.prepare("UPDATE commands SET status = ?, result = ?, done_at = ? WHERE id = ?")
         .bind(r.ok ? "done" : "failed", String(r.message || ""), t, cmd.id));
       stmts.push(env.DB.prepare("INSERT INTO events (pc_id, job_id, ts, level, kind, title, body) VALUES (?, ?, ?, ?, 'command', ?, ?)")
@@ -243,6 +249,33 @@ async function webApi(req, env, url) {
     return J({ code, expires });
   }
 
+  if (p === "/api/events" && m === "GET") {  // 이벤트 기록 페이지 (8개씩)
+    const pcId = url.searchParams.get("pc");
+    const page = Math.max(0, Number(url.searchParams.get("page") || 0));
+    const where = pcId ? "WHERE pc_id = ?" : "";
+    const args = pcId ? [pcId] : [];
+    const total = (await DB.prepare(`SELECT COUNT(*) AS n FROM events ${where}`).bind(...args).first()).n;
+    const events = (await DB.prepare(`SELECT * FROM events ${where} ORDER BY ts DESC LIMIT 8 OFFSET ?`)
+      .bind(...args, page * 8).all()).results;
+    return J({ now: nowS(), events, total, page, per: 8 });
+  }
+
+  const pjM = p.match(/^\/api\/pcs\/([\w]+)\/jobs$/);
+  if (pjM && m === "GET") {  // 렌더 기록 페이지 (8개씩)
+    const page = Math.max(0, Number(url.searchParams.get("page") || 0));
+    const total = (await DB.prepare("SELECT COUNT(*) AS n FROM jobs WHERE pc_id = ?").bind(pjM[1]).first()).n;
+    const jobs = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE pc_id = ? ORDER BY started DESC LIMIT 8 OFFSET ?`)
+      .bind(pjM[1], page * 8).all()).results;
+    return J({ now: nowS(), jobs: jobs.map((j) => jobOut(j)), total, page, per: 8 });
+  }
+
+  const ccM = p.match(/^\/api\/commands\/(\d+)\/cancel$/);
+  if (ccM && m === "POST") {
+    await DB.prepare("UPDATE commands SET status = 'cancelled', done_at = ? WHERE id = ? AND status = 'needs_choice'")
+      .bind(nowS(), Number(ccM[1])).run();
+    return J({ ok: true });
+  }
+
   const cmdM = p.match(/^\/api\/pcs\/([\w]+)\/commands$/);
   if (cmdM && m === "POST") {
     const id = cmdM[1];
@@ -312,7 +345,7 @@ async function recentCommands(DB, pcId) {
   const t = nowS();
   await DB.prepare("UPDATE commands SET status = 'expired' WHERE pc_id = ? AND status IN ('pending','sent') AND expires < ?")
     .bind(pcId, t - 60).run();
-  return (await DB.prepare("SELECT id, job_id, action, status, result, created, done_at FROM commands WHERE pc_id = ? ORDER BY id DESC LIMIT 5")
+  return (await DB.prepare("SELECT id, pc_id, job_id, action, status, result, created, done_at FROM commands WHERE pc_id = ? ORDER BY id DESC LIMIT 5")
     .bind(pcId).all()).results.map((c) => ({ ...c, label: ACTIONS[c.action] || c.action }));
 }
 

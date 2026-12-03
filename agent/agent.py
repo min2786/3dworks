@@ -321,7 +321,8 @@ class Monitor:
                 return False, "진행 중인 렌더가 없어요"
             return getattr(self, f"cmd_{action}")(job)
         if action == "start":
-            return self.cmd_max_render(c, "render")
+            pol = (c.get("args") or {}).get("exists", "")
+            return self.cmd_max_render(c, "render", exists=pol if pol in ("backup", "skip", "overwrite") else "")
         if action == "continue":
             job = self.target_job(c, active=False)
             if not job:
@@ -404,6 +405,27 @@ class Monitor:
                           f"3ds Max를 프로세스째 일시정지했어요. 재개할 때까지 Max 화면도 멈춰 있어요.",
                           level="info", job=job, kind="command")
 
+    def detect_local_pause(self, job, now):
+        """PC 앞에서 렌더 진행 창의 Pause 를 눌렀는지 확인 (버튼이 Resume 으로 바뀜)."""
+        try:
+            import winctl
+            state = winctl.dialog_state(self.max_pids())
+        except Exception:
+            return
+        if state == "paused" and not job.get("paused"):
+            job.update(paused=True, pause_method=job.get("pause_method") or "local", warned=None)
+            self.push(job)
+            if job["pause_method"] == "local":
+                self.cloud.event(job["id"], "info", "pause", f"⏸️ PC에서 렌더를 일시정지했어요 · {self.pc}\n{self.scene(job)}\n"
+                                                             f"일시정지 중에는 멈춤 경고를 보내지 않아요.")
+        elif state == "running" and job.get("paused") and job.get("pause_method") in ("local", "button"):
+            was_local = job.get("pause_method") == "local"
+            job.update(paused=False, pause_method=None)
+            job["last_progress"] = job["last_busy"] = now
+            self.push(job)
+            if was_local:
+                self.cloud.event(job["id"], "ok", "resume", f"▶️ PC에서 렌더를 재개했어요 · {self.pc}\n{self.scene(job)}")
+
     def cmd_resume(self, job):
         if not job.get("paused"):
             return True, "일시정지 상태가 아니에요"
@@ -423,7 +445,7 @@ class Monitor:
             self.push(job)
         return ok, msg
 
-    def cmd_max_render(self, c, action, scene=""):
+    def cmd_max_render(self, c, action, scene="", exists=""):
         """3ds Max 스크립트에 렌더 시작을 요청 (Max 가 한가할 때 2초 안에 처리)."""
         pw = self.procs.get("max")
         if pw is not None and not pw.alive:
@@ -434,7 +456,7 @@ class Monitor:
         d.mkdir(exist_ok=True)
         cid = int(c["id"])
         tmp = d / f"cmd_{cid}.tmp"
-        tmp.write_text(f"id={cid}\naction={action}\nscene={scene}\n", encoding="utf-8")
+        tmp.write_text(f"id={cid}\naction={action}\nscene={scene}\nexists={exists}\n", encoding="utf-8")
         os.replace(tmp, d / f"cmd_{cid}.txt")
         self.pending_cmds[cid] = time.time() + 25
         return None
@@ -610,8 +632,8 @@ class Monitor:
             exp = job["expected"]
             # 프레임 이벤트가 하나도 없으면(단일 이미지 등) 개수로 판단할 수 없어 완료로 본다
             result = "ok" if (exp is None or job["done"] == 0 or job["done"] >= exp) else "partial"
-            if result == "partial" and job.get("stop_requested"):
-                result = "stopped"
+            if result == "partial":
+                result = self.classify_early_end(job)
         else:
             results = e.get("results", [])
             job["results"], job["error"] = results, e.get("error", "")
@@ -627,6 +649,25 @@ class Monitor:
             else:
                 result = "partial"
         self.finish(job, result, now, thumb=e.get("thumb"))
+
+    def classify_early_end(self, job):
+        """프레임이 덜 끝났을 때: 사용자가 멈춘 건지(오류 아님), 오류인지 구분."""
+        if job.get("stop_requested"):
+            job["stop_by"] = "web"
+            return "stopped"
+        reason, line = mu.vray_end_reason(self.vray_log, job["started"])
+        if reason == "error":
+            job["error"] = line[:300]
+            return "error"
+        try:
+            import winctl
+            age = winctl.user_input_age()
+        except Exception:
+            age = None
+        if reason == "user" or (age is not None and age <= 20):
+            job["stop_by"] = "pc"  # PC 앞에서 Cancel·ESC 를 누른 것으로 판단
+            return "stopped"
+        return "partial"
 
     def finish(self, job, result, now, thumb=None, notify=True):
         job.update(status="finished", result=result, ended=now)
@@ -651,7 +692,7 @@ class Monitor:
             src = thumb
         if src:
             image = mu.make_thumbnail(src, DATA / "thumbs")
-        level = {"ok": "ok", "partial": "warn", "stopped": "warn"}.get(result, "error")
+        level = {"ok": "ok", "partial": "warn", "stopped": "info"}.get(result, "error")  # 사용자가 멈춘 건 문제 아님
         self.send(self.msg_end(job, result, dur), image, level=level, job=job, kind=result)
 
     # ------------------------------------------------------------ 주기 점검
@@ -753,6 +794,8 @@ class Monitor:
         if now - self._last_stage >= 5:
             self._last_stage = now
             for job in self.jobs.values():
+                if job["app"] == "max" and job.get("pause_method") != "suspend":
+                    self.detect_local_pause(job, now)
                 if job["app"] == "max":
                     st = mu.vray_stage(self.vray_log, job["started"])
                     if st and (st["text"], round(st["pct"])) != (
@@ -867,7 +910,8 @@ class Monitor:
         return msg
 
     def msg_end(self, job, result, dur):
-        head = {"ok": "✅ 렌더 완료", "partial": "⏹️ 렌더 중단됨", "stopped": "⏹️ 렌더 중지됨 (사용자)",
+        stop_by = {"web": " (웹에서 종료)", "pc": " (PC에서 취소)"}.get(job.get("stop_by"), " (사용자)")
+        head = {"ok": "✅ 렌더 완료", "partial": "⏹️ 렌더 중단됨 (원인 확인 필요)", "stopped": f"⏹️ 렌더 중지됨{stop_by}",
                 "error": "❌ 렌더 오류", "crash": f"💥 {APP_LABEL.get(job['app'], '')}이(가) 렌더 중에 종료됐어요 (크래시 의심)"}
         lines = [f"{head.get(result, '렌더 종료')} · {self.pc}", self.scene(job)]
         if result == "ok":
@@ -881,7 +925,9 @@ class Monitor:
         else:
             lines.append(f"{self.frames_str(job)}까지 진행 · 경과 {mu.fmt_dur(dur)}")
             if result == "partial":
-                lines.append("사용자가 취소했거나 오류로 멈췄어요.")
+                lines.append("사용자 조작이나 오류 기록이 없어 원인을 알 수 없어요. PC를 확인해 주세요.")
+            elif result == "stopped":
+                lines.append("사용자가 멈춘 것으로 보여 오류로 치지 않았어요.")
             for r in job.get("results", []):
                 if r.get("status") != "DONE":
                     lines.append(f"- {r.get('name')}: {r.get('status')}")
