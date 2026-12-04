@@ -27,10 +27,8 @@ def _children(hwnd):
     def cb(child, _lp):
         cls = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(ctypes.c_void_p(child), cls, 64)
-        n = user32.GetWindowTextLengthW(ctypes.c_void_p(child))
-        txt = ctypes.create_unicode_buffer(n + 1)
-        user32.GetWindowTextW(ctypes.c_void_p(child), txt, n + 1)
-        out.append((child, cls.value, txt.value.replace("&", "").strip()))
+        txt = winshot.window_text(ctypes.c_void_p(child))  # Max 가 바빠도 기다리지 않음
+        out.append((child, cls.value, txt.replace("&", "").strip()))
         return True
 
     user32.EnumChildWindows(ctypes.c_void_p(hwnd), cb, 0)
