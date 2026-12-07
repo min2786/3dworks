@@ -83,6 +83,21 @@ def set_autostart(on):
                 pass
 
 
+def remove_legacy_autostart():
+    """설치 프로그램 이전(파이썬 스크립트 시절) install_autostart.bat 이 만든 시작프로그램 VBS 를 지운다.
+    그 폴더가 없어지면 Windows 로그인 때마다 '지정된 경로를 찾을 수 없습니다' 오류 창이 뜬다.
+    지금은 레지스트리(HKCU Run)로 자동 실행한다."""
+    if sys.platform != "win32":
+        return
+    p = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/SIDRenderMonitor.vbs"
+    try:
+        if p.exists():
+            p.unlink()
+            log.info("예전 시작프로그램 스크립트 삭제: %s", p)
+    except OSError:
+        log.warning("예전 시작프로그램 스크립트를 지우지 못했어요: %s", p)
+
+
 # ---------------------------------------------------------------- 트레이 앱
 class TrayApp:
     def __init__(self):
@@ -394,6 +409,7 @@ def main():
         return 0
 
     if args.install_scripts:
+        remove_legacy_autostart()
         lines, need_admin = scripts_installer.install(max_=not args.ae_only, ae=True)
         agent.DATA.mkdir(parents=True, exist_ok=True)
         (agent.DATA / "scripts_install.log").write_text("\n".join(lines), encoding="utf-8")
@@ -419,6 +435,7 @@ def main():
     agent.setup_logging()
     low_priority()
     log.info("SID 렌더 모니터 v%s 시작", VERSION)
+    remove_legacy_autostart()
     TrayApp().run()
     return 0
 

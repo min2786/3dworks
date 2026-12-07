@@ -1067,7 +1067,7 @@ def main():
             print(f"연결 실패: {e}")
             return 1
         print(f"연결 완료! 웹 대시보드에 '{cred.get('name')}' PC로 등록됐어요.")
-        print("에이전트를 다시 시작하면 (PC 재시작 또는 install_autostart.bat) 상태가 웹에 올라가요.")
+        print("에이전트를 다시 시작하면 (트레이 → 종료 후 다시 실행, 또는 PC 재시작) 상태가 웹에 올라가요.")
         return 0
     if args.test:
         return cmd_test(cfg)

@@ -53,6 +53,10 @@ Name: "{autodesktop}\SID 렌더 모니터"; Filename: "{app}\SIDRenderMonitor.ex
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SID Render Monitor"; ValueData: """{app}\SIDRenderMonitor.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
+[InstallDelete]
+; 예전(스크립트 설치 시절) 시작프로그램 VBS: 폴더가 없어져 로그인 때 오류 창이 뜨므로 지움
+Type: files; Name: "{userstartup}\SIDRenderMonitor.vbs"
+
 [Run]
 Filename: "{app}\SIDRenderMonitor.exe"; Parameters: "--install-scripts --quiet"; Flags: runhidden waituntilterminated; StatusMsg: "3ds Max·After Effects 스크립트 설치 중..."
 Filename: "{app}\SIDRenderMonitor.exe"; Description: "SID 렌더 모니터 실행"; Flags: nowait postinstall
