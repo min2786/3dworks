@@ -331,7 +331,7 @@ function markNav() {
   }
   if (window.scrollY < 40) cur = "top";
   else if (innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) cur = "sec-settings";  // 맨 아래
-  if (cur === "sec-pc") cur = "sec-system";
+  if (cur === "sec-pc" || cur === "sec-system") cur = "sec-now";  // 시스템·PC 카드는 현재 렌더링과 같은 줄
   setNav(cur);
 }
 window.addEventListener("scroll", markNav, { passive: true });
