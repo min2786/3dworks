@@ -46,8 +46,8 @@ svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; s
   padding: 22px 14px 18px; border-right: 1px solid var(--line); background: #1C1C1B; z-index: 30; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; }
 .brand-mark { width: 34px; height: 34px; object-fit: contain; }
-.brand-text { display: flex; flex-direction: column; gap: 3px; }
-.brand-word { height: 17px; width: auto; }
+.brand-text { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.brand-word { height: 22px; width: auto; max-width: none; object-fit: contain; }  /* 원본 비율 유지 (940×550) */
 .brand-text span { font-family: var(--latin); font-size: 13px; font-weight: 500; color: var(--dim); letter-spacing: .02em; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav a { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: var(--r); color: var(--dim); font-weight: 500; }
@@ -312,7 +312,7 @@ table.list { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* ---------------------------------------------------------------- 로그인·모달·라이트박스 */
 .login { grid-column: 1 / -1; max-width: 380px; width: 100%; margin: 10vh auto 0; display: flex; flex-direction: column; gap: 14px; }
 .login .logo { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 8px; }
-.login .logo img:first-child { width: 48px; } .login .logo img:last-child { height: 26px; }
+.login .logo img:first-child { height: 52px; width: auto; } .login .logo img:last-child { height: 30px; width: auto; }
 .login .sub { text-align: center; color: var(--dim); margin: -6px 0 6px; font-family: var(--latin); }
 .modal { position: fixed; inset: 0; z-index: 70; background: rgba(0,0,0,.6); display: grid; place-items: center; padding: 20px; }
 .lightbox { position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,.9); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 20px; cursor: zoom-out; }
@@ -349,8 +349,8 @@ body.locked .body { margin-left: 0; }
   .body { margin-left: 0; }
   .top { height: auto; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; flex-wrap: wrap; gap: 10px; }
   .top-brand { display: flex; align-items: center; gap: 8px; }
-  .top-brand img { width: 28px; height: 28px; object-fit: contain; }
-  .top-brand img.w { width: auto; height: 15px; }
+  .top-brand img { height: 28px; width: auto; object-fit: contain; }
+  .top-brand img.w { height: 18px; }
   .top-title { font-size: 14px; color: var(--dim); font-weight: 500; }
   .top-status { margin-left: auto; font-size: 12px; }
   .search { order: 5; width: 100%; margin: 0; }
