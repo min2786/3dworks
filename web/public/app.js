@@ -180,8 +180,9 @@ function jobControls(j, pc, compact = false) {
   if (j.app === "ae") return cmdBtn("rerender", "다시 렌더링", j.id, "ghost", "resume");
   return "";
 }
+const SILENT = new Set(["sysinfo", "queue_move"]);  // 결과 줄을 따로 보여주지 않는 가벼운 명령
 function cmdStatus(cmds, jobId) {
-  const c = (cmds || []).find((x) => !jobId || !x.job_id || x.job_id === jobId);
+  const c = (cmds || []).filter((x) => !SILENT.has(x.action)).find((x) => !jobId || !x.job_id || x.job_id === jobId);
   if (!c || now() - (c.done_at || c.created) > 300) return "";
   if (c.status === "needs_choice") {
     let info = {};
@@ -228,7 +229,7 @@ function showLogin() {
   $("#drawer").hidden = true;
   main.__h = null;
   main.innerHTML = `<form class="login panel" id="loginForm">
-    <div class="logo"><img src="/sid_mark.png" alt=""><img src="/sid_wordmark_white.png" alt="SID"></div>
+    <div class="logo"><img src="/sid_logo_white.png" alt="SID"></div>
     <div class="sub">RenderFarm</div>
     <div class="field"><label for="pw">관리자 비밀번호</label><input id="pw" type="password" autocomplete="current-password" autofocus></div>
     <div class="err" id="loginErr" role="alert"></div>
@@ -295,21 +296,43 @@ $("#search").addEventListener("input", (e) => {
 });
 
 // 메뉴: 같은 화면 안의 구역으로 이동 + 지금 보고 있는 구역 표시
+// 누른 메뉴가 곧바로 켜지고, 그 구역이 화면에 보이는 동안은 그대로 유지한다
+// (현재 렌더링·시스템처럼 한 줄에 나란히 있는 구역은 스크롤 위치만으로 구분할 수 없어서)
+let navPick = null, navLock = 0;
+function setNav(sec) { $$("[data-sec]").forEach((a) => a.classList.toggle("on", a.dataset.sec === sec)); }
 document.addEventListener("click", (e) => {
   const a = e.target.closest("[data-sec]");
   if (!a) return;
   e.preventDefault();
   if (location.hash.startsWith("#/job/")) location.hash = "#/";
-  const el = document.getElementById(a.dataset.sec);
-  if (el) el.scrollIntoView({ block: "start" });
-  if (a.dataset.sec === "top") window.scrollTo({ top: 0 });
+  const sec = a.dataset.sec;
+  navPick = sec;
+  navLock = Date.now() + 1500;  // 부드러운 스크롤이 끝날 때까지 스크롤 감지가 덮어쓰지 않게
+  setNav(sec);
+  if (sec === "top") window.scrollTo({ top: 0 });
+  else document.getElementById(sec)?.scrollIntoView({ block: "start" });
 });
+function inView(id) {
+  const el = document.getElementById(id);
+  if (!el) return false;
+  const r = el.getBoundingClientRect();
+  return r.bottom > 80 && r.top < innerHeight - 40;
+}
 function markNav() {
-  const ids = ["sec-settings", "sec-events", "sec-history", "sec-queue", "sec-system", "sec-now"];
-  let cur = "top";
-  for (const id of ids) { const el = document.getElementById(id); if (el && el.getBoundingClientRect().top < 140) { cur = id; break; } }
+  if (Date.now() < navLock) { setNav(navPick); return; }
+  if (navPick && (navPick === "top" ? window.scrollY < 40 : inView(navPick))) { setNav(navPick); return; }
+  navPick = null;
+  const ids = ["sec-now", "sec-system", "sec-pc", "sec-queue", "sec-events", "sec-history", "sec-settings"];
+  let cur = "top", best = -Infinity;
+  for (const id of ids) {  // 기준선(140px)을 지난 구역 중 가장 아래 것. 나란히 있으면 왼쪽(앞) 구역
+    const el = document.getElementById(id);
+    const t = el ? el.getBoundingClientRect().top : Infinity;
+    if (t <= 140 && t > best + 1) { best = t; cur = id; }
+  }
   if (window.scrollY < 40) cur = "top";
-  $$("[data-sec]").forEach((a) => a.classList.toggle("on", a.dataset.sec === cur || (cur === "sec-pc" && a.dataset.sec === "sec-system")));
+  else if (innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) cur = "sec-settings";  // 맨 아래
+  if (cur === "sec-pc") cur = "sec-system";
+  setNav(cur);
 }
 window.addEventListener("scroll", markNav, { passive: true });
 
@@ -495,11 +518,30 @@ function sysPanel(info) {
   }).join("");
   const apps = info.apps || {};
   const app = (key, label, code) => `<div class="app-pill ${apps[key] ? "on" : ""}"><span class="ico ${key}">${code}</span><span>${label}<small>${apps[key] ? "실행 중" : "꺼짐"}</small></span></div>`;
-  return `<div class="ph"><h2>${ic("cpu")}시스템 리소스</h2><div class="sp"><span class="chip ${S.pc.online ? "ok" : ""}">${S.pc.online ? "30초마다" : "오프라인"}</span></div></div>
+  const ts = info.ts || S.pc.last_seen;
+  const busy = sysBusy && now() < sysBusy.until && (info.ts || 0) <= sysBusy.from;
+  const head = S.pc.online
+    ? `<button class="chip refresh ${busy ? "spin" : ""}" data-sysref title="눌러서 지금 새로고침 (자동: 30초마다)" ${busy ? "disabled" : ""}>${ic("resume")}<span>${busy ? "새로고침 중" : `${ts ? ago(ts) : ""} · 30초마다 갱신`}</span></button>`
+    : `<span class="chip">오프라인</span>`;
+  return `<div class="ph"><h2>${ic("cpu")}시스템 리소스</h2><div class="sp">${head}</div></div>
     <div class="gauges">${gauge("CPU", info.cpu)}${gauge("GPU", g ? g.util : null, g ? `${g.temp}°C` : "")}${gauge("RAM", ram ? ram.used * 100 / ram.total : null, ram ? `${ram.used}/${ram.total}GB` : "")}</div>
     ${disks ? `<div class="disks">${disks}</div>` : ""}
     <div class="apps">${app("max", "3ds Max", "3")}${app("ae", "After Effects", "Ae")}</div>`;
 }
+
+let sysBusy = null;  // {from, until}: 새로고침을 누른 뒤 새 값이 올 때까지 표시
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-sysref]");
+  if (!b || !S.pc) return;
+  sysBusy = { from: (S.pc.info || {}).ts || now(), until: now() + 15 };
+  put($("#sec-system"), sysPanel(S.pc.info || {}));
+  try {
+    await api(`/api/pcs/${S.pc.id}/commands`, { method: "POST", body: { action: "sysinfo" } });
+  } catch (err) { sysBusy = null; if (err.message !== "login") alert(err.message); }
+  // PC는 4초마다 명령을 확인하고 바로 새 값을 보낸다 → 잠깐씩 빨리 확인
+  for (const ms of [3000, 6000, 9000, 13000]) setTimeout(() => { if (sysBusy) tick(); }, ms);
+  setTimeout(() => { sysBusy = null; tick(); }, 15500);
+});
 
 // ---- PC 상태
 function pcPanel(pc, info) {

@@ -11,8 +11,9 @@ const sha256 = async (s) => hex(await crypto.subtle.digest("SHA-256", new TextEn
 const MAX_IMAGE = 1_900_000;
 const ACTIONS = { stop: "렌더링 종료", pause: "일시정지", resume: "재개", start: "열린 씬 렌더링 시작",
   continue: "이어서 렌더링", rerender: "다시 렌더링",
-  queue_pause: "대기열 일시정지", queue_resume: "대기열 다시 시작", queue_move: "대기열 순서 변경" };
-const QUIET = new Set(["queue_move"]);  // 이벤트 기록을 남기지 않는 가벼운 명령
+  queue_pause: "대기열 일시정지", queue_resume: "대기열 다시 시작", queue_move: "대기열 순서 변경",
+  sysinfo: "시스템 정보 새로고침" };
+const QUIET = new Set(["queue_move", "sysinfo"]);  // 이벤트 기록을 남기지 않는 가벼운 명령
 const CMD_TTL = 120;  // 2분 안에 PC가 받지 않으면 무효
 const ONLINE_SEC = 90;
 

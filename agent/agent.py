@@ -324,6 +324,9 @@ class Monitor:
         action = c.get("action")
         if action.startswith("queue_"):
             return self.queue.command(action, c.get("args") or {})
+        if action == "sysinfo":  # 웹에서 시스템 리소스 새로고침
+            self.cloud.refresh_info()
+            return True, "시스템 정보를 새로 보냈어요"
         if action in ("stop", "pause", "resume"):
             job = self.target_job(c)
             if not job:

@@ -113,6 +113,11 @@ class Cloud:
         return f"{self.url}/#/job/{self.pc_id}.{job_id}" if self.enabled else ""
 
     # -------------------------------------------------------- 주기 작업 (메인 루프에서 호출)
+    def refresh_info(self):
+        """다음 주기에 시스템 정보(GPU 포함)를 바로 다시 보냄"""
+        self._last_info = 0
+        _gpu_cache["t"] = 0
+
     def periodic(self, apps_alive, force_shot=False, render_pids=None):
         if not self.enabled:
             return
@@ -254,7 +259,8 @@ _gpu_cache = {"t": 0, "v": []}
 
 
 def system_info(apps_alive):
-    info = {"hostname": socket.gethostname(), "agent": AGENT_VERSION, "apps": apps_alive, "os": os_name()}
+    info = {"hostname": socket.gethostname(), "agent": AGENT_VERSION, "apps": apps_alive, "os": os_name(),
+            "ts": round(time.time())}
     if mu.psutil:
         ps = mu.psutil
         info["cpu"] = ps.cpu_percent(None)

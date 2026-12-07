@@ -44,15 +44,16 @@ svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; s
 .app { min-height: 100vh; }
 .side { position: fixed; inset: 0 auto 0 0; width: var(--side); display: flex; flex-direction: column; gap: 22px;
   padding: 22px 14px 18px; border-right: 1px solid var(--line); background: #1C1C1B; z-index: 30; }
-.brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; }
-.brand-mark { width: 34px; height: 34px; object-fit: contain; }
-.brand-text { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.brand-word { height: 22px; width: auto; max-width: none; object-fit: contain; }  /* 원본 비율 유지 (940×550) */
-.brand-text span { font-family: var(--latin); font-size: 13px; font-weight: 500; color: var(--dim); letter-spacing: .02em; }
+/* 로고는 원본 구성(마크 + 워드마크) 그대로, 서비스 이름은 구분선 뒤에 따로 붙인다 */
+.brand { display: flex; align-items: center; gap: 11px; padding: 2px 8px; }
+.brand-logo { height: 28px; width: auto; max-width: none; flex: none; }   /* 원본 비율 668×263 */
+.brand-mark { display: none; height: 34px; width: auto; }
+.brand-sep { width: 1px; height: 20px; background: var(--line-2); flex: none; }
+.brand-name { font-family: var(--latin); font-size: 15px; font-weight: 500; color: var(--dim); letter-spacing: .01em; white-space: nowrap; }
 .nav { display: flex; flex-direction: column; gap: 2px; }
 .nav a { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: var(--r); color: var(--dim); font-weight: 500; }
 .nav a:hover { background: var(--raised); color: var(--text); }
-.nav a.on { background: var(--raised); color: var(--text); box-shadow: inset 3px 0 0 var(--lime); }
+.nav a.on { background: var(--raised); color: var(--text); }
 .side-pc { margin-top: auto; }
 .side-logout { display: flex; align-items: center; gap: 10px; background: none; border: 0; color: var(--faint); padding: 8px 12px; cursor: pointer; border-radius: var(--r); }
 .side-logout:hover { color: var(--text); background: var(--raised); }
@@ -108,6 +109,12 @@ main { padding: 24px 28px 64px; display: grid; gap: 18px; grid-template-columns:
 .chip.warn { color: var(--warn); border-color: rgba(245,165,36,.35); background: rgba(245,165,36,.08); }
 .chip.error { color: var(--error); border-color: rgba(239,90,94,.4); background: rgba(239,90,94,.08); }
 a.chip:hover { color: var(--text); }
+button.chip { font: inherit; font-size: 12px; cursor: pointer; }
+.chip.refresh { color: var(--done); border-color: rgba(181,211,52,.35); background: rgba(181,211,52,.08); min-height: 30px; }
+.chip.refresh:hover:not(:disabled) { background: rgba(181,211,52,.16); }
+.chip.refresh.spin svg { animation: spin 1s linear infinite; }
+.chip.refresh:disabled { cursor: default; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .bar { height: 6px; background: var(--queued); border-radius: 99px; overflow: hidden; }
 .bar > i { display: block; height: 100%; width: 0; background: var(--yellow); border-radius: 99px; transition: width .6s ease; }
 .bar.done > i { background: var(--lime); } .bar.warn > i { background: var(--warn); } .bar.error > i { background: var(--error); }
@@ -191,7 +198,7 @@ a.chip:hover { color: var(--text); }
 .gauge .lbl { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 1; max-width: 104px; margin: 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; }
 .gauge .lbl b { font-family: var(--latin); font-size: 20px; font-weight: 600; line-height: 1; }
 .gauge .lbl span { font-size: 11px; color: var(--dim); margin-top: 3px; }
-.gauge .sub { font-size: 11px; color: var(--faint); text-align: center; font-family: var(--latin); }
+.gauge .sub { font-size: 11px; color: var(--faint); text-align: center; font-family: var(--latin); margin-top: -12px; }
 .disks { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
 .disk { display: grid; grid-template-columns: 30px 1fr auto; gap: 10px; align-items: center; font-size: 12px; }
 .disk .bar { height: 5px; }
@@ -312,7 +319,7 @@ table.list { width: 100%; border-collapse: collapse; font-size: 13px; }
 /* ---------------------------------------------------------------- 로그인·모달·라이트박스 */
 .login { grid-column: 1 / -1; max-width: 380px; width: 100%; margin: 10vh auto 0; display: flex; flex-direction: column; gap: 14px; }
 .login .logo { display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 8px; }
-.login .logo img:first-child { height: 52px; width: auto; } .login .logo img:last-child { height: 30px; width: auto; }
+.login .logo img { height: 48px; width: auto; max-width: none; }
 .login .sub { text-align: center; color: var(--dim); margin: -6px 0 6px; font-family: var(--latin); }
 .modal { position: fixed; inset: 0; z-index: 70; background: rgba(0,0,0,.6); display: grid; place-items: center; padding: 20px; }
 .lightbox { position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,.9); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 20px; cursor: zoom-out; }
@@ -332,7 +339,8 @@ body.locked .body { margin-left: 0; }
 @media (max-width: 1100px) {
   :root { --side: 76px; }
   .side { padding: 18px 10px; align-items: center; }
-  .brand-text, .nav a span, .side-pc, .side-logout { display: none; }
+  .brand-logo, .brand-sep, .brand-name, .side-pc, .side-logout { display: none; }
+  .brand-mark { display: block; }
   .nav a { font-size: 0; justify-content: center; padding: 12px; }
   .nav a svg { width: 20px; height: 20px; }
   .g-now, .g-sys, .g-queue, .g-history { grid-column: 1 / -1; }
@@ -349,8 +357,7 @@ body.locked .body { margin-left: 0; }
   .body { margin-left: 0; }
   .top { height: auto; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; flex-wrap: wrap; gap: 10px; }
   .top-brand { display: flex; align-items: center; gap: 8px; }
-  .top-brand img { height: 28px; width: auto; object-fit: contain; }
-  .top-brand img.w { height: 18px; }
+  .top-brand img { height: 24px; width: auto; max-width: none; }
   .top-title { font-size: 14px; color: var(--dim); font-weight: 500; }
   .top-status { margin-left: auto; font-size: 12px; }
   .search { order: 5; width: 100%; margin: 0; }
