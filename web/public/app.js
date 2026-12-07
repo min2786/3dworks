@@ -5,6 +5,7 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const main = $("#main");
+const SKEL_MAIN = main.innerHTML;  // index.html 의 불러오는 중 자리 표시
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ic = (name, cls = "") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const APP = { max: "3ds Max", ae: "After Effects" };
@@ -108,6 +109,15 @@ function statusChip(j, pcOnline = true) {
 function barClass(j) {
   if (j.status === "active") return j.warned ? "warn" : "";
   return j.result === "ok" ? "done" : j.result === "error" || j.result === "crash" ? "error" : "warn";
+}
+// 남은 프레임을 저장할 공간이 모자라 보이면 경고 (PC 앱 1.6.7+ 이 보내는 job.disk)
+function diskShort(j) {
+  const d = j.disk;
+  return d && d.need != null && d.free != null && j.status === "active" && d.need > d.free * 0.95 ? d : null;
+}
+function diskAlert(j) {
+  const d = diskShort(j);
+  return d ? `<div class="alert error" style="margin-top:12px">${ic("disk")}<span>저장 공간이 모자랄 것 같아요. ${esc(d.drive)} 드라이브에 ${d.free}GB 남았는데, 남은 프레임을 저장하려면 약 ${d.need}GB가 필요해요. 공간을 비우거나 저장 경로를 바꿔 주세요.</span></div>` : "";
 }
 function warnText(w) {
   return w === "idle" ? "CPU 사용이 멈춘 상태예요. PC에 오류 창이 떠 있는지 확인해 주세요."
@@ -227,7 +237,7 @@ function showLogin() {
   document.body.classList.add("locked");
   $("#logout").hidden = true;
   $("#drawer").hidden = true;
-  main.__h = null;
+  main.__h = null; main.removeAttribute("aria-busy");
   main.innerHTML = `<form class="login panel" id="loginForm">
     <div class="logo"><img src="/sid_logo_white.png" alt="SID"></div>
     <div class="sub">RenderFarm</div>
@@ -241,6 +251,7 @@ function showLogin() {
       await api("/api/login", { method: "POST", body: { password: $("#pw").value } });
       document.body.classList.remove("locked");
       built = false;
+      main.__h = null; main.innerHTML = SKEL_MAIN; main.setAttribute("aria-busy", "true");
       route();
     } catch (err) { $("#loginErr").textContent = err.message === "login" ? "비밀번호가 맞지 않아요" : err.message; }
   });
@@ -251,7 +262,7 @@ $("#logout").addEventListener("click", async () => { await fetch("/api/logout");
 let built = false;
 function buildDashboard() {
   built = true;
-  main.__h = null;
+  main.__h = null; main.removeAttribute("aria-busy");
   main.innerHTML = `
     <section class="hello" id="top">
       <div><h1 id="hTitle"></h1><p id="hSub"></p></div>
@@ -490,7 +501,9 @@ function nowPanel(active) {
       <span>${ic("frames")}프레임 <b>${cur >= 0 && j.expected > 1 ? nums[cur] : j.expected === 1 ? "단일" : (j.done || 0)}</b></span>
       <span>${ic("clock")}경과 <b>${fmtDur(now() - j.started)}</b></span>
       ${rem != null && j.expected > 1 && !j.warned ? `<span>${ic("history")}남은 약 <b>${fmtDur(rem)}</b></span><span>${ic("flag")}예상 완료 <b>${clock(now() + rem)}</b></span>` : ""}
+      ${j.disk && j.disk.free != null && !diskShort(j) ? `<span title="출력 드라이브 남은 용량${j.disk.need != null ? `, 남은 프레임에 약 ${j.disk.need}GB 필요` : ""}">${ic("disk")}${esc(j.disk.drive)} <b>${Math.round(j.disk.free)}GB</b> 남음</span>` : ""}
     </div>
+    ${diskAlert(j)}
     ${stg ? `<div class="stage"><span>${esc(stg.text || "")}</span><span class="num">${stg.pct != null ? Math.round(stg.pct) + "%" : ""}</span><div class="bar"><i style="width:${stg.pct || 0}%"></i></div></div>` : ""}
     ${ribbon}
     ${!pc.online ? `<div class="alert error" style="margin-top:12px">${ic("alert")}<span>렌더링 중에 PC 신호가 끊겼어요 (${ago(pc.last_seen)}). PC가 꺼졌거나 멈췄을 수 있어요.</span></div>`
@@ -604,12 +617,13 @@ function queuePanel(pc) {
 // ---- 렌더링 기록
 function jobsTable(jobs) {
   if (!jobs.length) return `<div class="empty-note">${S.q || S.filter || S.when !== "all" ? "조건에 맞는 렌더링 기록이 없어요." : "아직 렌더링 기록이 없어요."}</div>`;
-  return `<table class="list"><thead><tr><th>시작</th><th>프로그램</th><th>파일</th><th>프레임</th><th>소요 시간</th><th>결과</th></tr></thead><tbody>
+  return `<table class="list"><thead><tr><th>시작</th><th>프로그램</th><th>파일</th><th>프레임</th><th>소요 시간</th><th>결과</th><th><span class="sr">저장 폴더</span></th></tr></thead><tbody>
     ${jobs.map((j) => `<tr data-job-open="${esc(j.id)}" tabindex="0">
       <td class="when num">${stamp(j.started)}</td><td class="prog">${APP[j.app] || esc(j.app)}</td>
       <td class="fn" title="${esc(j.scene || "")}">${esc(sceneName(j))}${j.camera ? `<small>${esc(j.camera)}</small>` : ""}</td>
       <td class="fr num">${j.expected === 1 ? "1장" : `${j.done || 0} / ${j.expected ?? "?"}`}</td>
-      <td class="du">${fmtDur((j.ended || now()) - j.started)}</td><td class="res">${statusChip(j)}</td></tr>`).join("")}</tbody></table>`;
+      <td class="du">${fmtDur((j.ended || now()) - j.started)}</td><td class="res">${statusChip(j)}</td>
+      <td class="cp">${copyBtn((j.outputs || [])[0])}</td></tr>`).join("")}</tbody></table>`;
 }
 document.addEventListener("keydown", (e) => {
   const tr = e.target.closest && e.target.closest("tr[data-job-open]");
@@ -641,6 +655,34 @@ async function exportCsv() {
   } catch (err) { if (err.message !== "login") alert(err.message); }
   b.disabled = false;
 }
+
+// ---- 저장 폴더 경로 복사
+function copyBtn(out) {
+  if (!out) return "";
+  const d = dir(out).replace(/\//g, "\\");  // Windows 탐색기에 바로 붙여 넣을 수 있게
+  return `<button class="btn ghost icon sm copy" data-copy="${esc(d)}" aria-label="저장 폴더 경로 복사" title="저장 폴더 경로 복사: ${esc(d)}">${ic("copy")}</button>`;
+}
+function toast(text) {
+  let t = $("#toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; t.className = "toast"; t.setAttribute("role", "status"); document.body.appendChild(t); }
+  t.textContent = text;
+  t.classList.add("on");
+  clearTimeout(t.__t);
+  t.__t = setTimeout(() => t.classList.remove("on"), 2200);
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-copy]");
+  if (!b) return;
+  e.stopPropagation();
+  const text = b.dataset.copy;
+  try { await navigator.clipboard.writeText(text); }
+  catch {  // 보안 연결이 아니거나 권한이 없을 때
+    const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch {}
+    ta.remove();
+  }
+  toast(`저장 폴더 경로를 복사했어요: ${text}`);
+}, true);
 
 // ---- 이벤트 타임라인
 function evIcon(e) {
@@ -678,7 +720,36 @@ function renderSettings() {
     </form>
     <div class="err" id="setMsg" style="color:var(--dim);margin-top:6px"></div>
     <div class="pair" id="pairBox"><span>PC를 바꾸거나 다시 연결해야 하면 연결 코드를 만들어 PC 앱 설정 창에 입력하세요.</span>
-      <button class="btn ghost sm" id="mkCode">${ic("link")}연결 코드 만들기</button></div>`;
+      <button class="btn ghost sm" id="mkCode">${ic("link")}연결 코드 만들기</button></div>
+    <form class="pwbox" id="pwForm" autocomplete="on">
+      <div class="pw-head"><b>관리자 비밀번호</b><span class="dim" id="pwInfo"></span></div>
+      <input type="text" name="username" value="SID RenderFarm" autocomplete="username" hidden>
+      <div class="pw-grid">
+        <div class="field"><label for="pwCur">지금 비밀번호</label><input id="pwCur" type="password" autocomplete="current-password" required></div>
+        <div class="field"><label for="pwNew">새 비밀번호 (8자 이상)</label><input id="pwNew" type="password" autocomplete="new-password" minlength="8" required></div>
+        <div class="field"><label for="pwNew2">새 비밀번호 확인</label><input id="pwNew2" type="password" autocomplete="new-password" minlength="8" required></div>
+        <button class="btn">${ic("check")}비밀번호 바꾸기</button>
+      </div>
+      <div class="err" id="pwMsg" role="alert"></div>
+      <div class="faint" style="font-size:12px">바꾸면 이 기기를 빼고 다른 기기는 모두 로그아웃돼요. 5번 틀리면 10분 동안 로그인할 수 없어요.</div>
+    </form>`;
+  api("/api/settings").then((r) => { const el = $("#pwInfo"); if (el) el.textContent = r.password_changed ? `${stamp(r.password_changed)}에 바꿈` : "아직 처음 설정한 비밀번호를 쓰고 있어요"; }).catch(() => {});
+  $("#pwForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("#pwMsg");
+    msg.style.color = "";
+    if ($("#pwNew").value !== $("#pwNew2").value) { msg.textContent = "새 비밀번호 두 칸이 서로 달라요"; return; }
+    const btn = $("#pwForm button");
+    btn.disabled = true;
+    try {
+      await api("/api/settings/password", { method: "POST", body: { current: $("#pwCur").value, next: $("#pwNew").value } });
+      e.target.reset();
+      msg.style.color = "var(--done)";
+      msg.textContent = "비밀번호를 바꿨어요. 다음 로그인부터 새 비밀번호를 쓰세요.";
+      $("#pwInfo").textContent = "방금 바꿈";
+    } catch (err) { if (err.message !== "login") msg.textContent = err.message; }
+    btn.disabled = false;
+  });
   $("#setForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
@@ -710,7 +781,7 @@ function renderOnboard() {
   $("#synced").innerHTML = `<i class="dot"></i>연결된 PC 없음`;
   put($("#sidePc"), "");
   if ($("#onboard")) return;
-  main.__h = null;
+  main.__h = null; main.removeAttribute("aria-busy");
   main.innerHTML = `<section class="panel onboard" id="onboard">
     <img src="/sid_mark.png" alt="">
     <h1>렌더링 PC를 연결하세요</h1>
@@ -747,7 +818,8 @@ async function drawer(id) {
   } else if (active) {
     nowP = `<div class="label">지금 렌더링 중인 프레임</div><div class="big">${j.expected === 1 ? "STILL" : curIdx >= 0 ? nums[curIdx] : "—"}</div>
       <div class="dim" style="font-size:13px">${j.expected > 1 ? `${(j.done || 0) + 1}번째 / 총 ${j.expected}장` : "단일 이미지 렌더링"}</div>
-      ${j.paused ? `<div class="alert" style="margin-top:12px">${ic("pause")}<span>원격으로 일시정지됨</span></div>` : j.warned ? `<div class="alert" style="margin-top:12px">${ic("alert")}<span>${warnText(j.warned)}</span></div>` : ""}`;
+      ${j.paused ? `<div class="alert" style="margin-top:12px">${ic("pause")}<span>원격으로 일시정지됨</span></div>` : j.warned ? `<div class="alert" style="margin-top:12px">${ic("alert")}<span>${warnText(j.warned)}</span></div>` : ""}
+      ${diskAlert(j)}`;
   } else {
     nowP = `<div class="label">렌더링 결과</div><div class="big ${j.result === "ok" ? "done" : "bad"}" style="${j.result === "ok" ? "font-family:var(--ko);font-size:26px" : ""}">${rt}</div>
       <div class="dim" style="font-size:13px">${j.ended ? `${stamp(j.ended)} 종료` : ""}</div>
@@ -808,7 +880,7 @@ function report(j, nums, secs, active) {
       <dt>시작</dt><dd class="num">${stamp(j.started)}</dd><dt>종료</dt><dd class="num">${j.ended ? stamp(j.ended) : "-"}</dd>
       <dt>총 소요</dt><dd>${fmtDur((j.ended || now()) - j.started)}</dd>
       ${vals.length ? `<dt>프레임 시간</dt><dd>평균 ${fmtDur(vals.reduce((a, b) => a + b, 0) / vals.length)}, 최소 ${fmtDur(Math.min(...vals))}, 최대 ${fmtDur(Math.max(...vals))}</dd>` : ""}
-      <dt>저장 위치</dt><dd>${(j.outputs || []).map((o) => esc(dir(o))).join("<br>") || "저장 안 함"}</dd></dl>`;
+      <dt>저장 위치</dt><dd>${(j.outputs || []).map((o) => `<span class="pathline">${esc(dir(o))}${copyBtn(o)}</span>`).join("") || "저장 안 함"}</dd></dl>`;
   }
   if (vals.length > 1) {
     const W = 600, H = 150, max = Math.max(...vals), n = secs.length, bw = W / n;
@@ -823,6 +895,11 @@ function report(j, nums, secs, active) {
   }
   return h;
 }
+
+// ------------------------------------------------------------------ 불러오는 동안 보여줄 자리 (빈 화면 대신)
+const sk = (h, w = "100%", r = 10) => `<i class="sk" style="height:${h}px;width:${w};border-radius:${r}px"></i>`;
+const SKEL_DRAWER = `<div class="skel" aria-busy="true" aria-label="불러오는 중" style="padding-top:24px">${sk(26, "45%")}${sk(18, "30%")}
+  <div class="hero3" style="margin-top:20px">${sk(200, "100%", 16)}${sk(200, "100%", 16)}${sk(200, "100%", 16)}</div>${sk(8)}${sk(160, "100%", 16)}</div>`;
 
 // ------------------------------------------------------------------ 갱신 루프 + 라우터
 let timer = null;
@@ -846,7 +923,7 @@ function route() {
   drawerId = m ? m[1] : null;
   const dr = $("#drawer");
   if (drawerId) {
-    if (dr.hidden) { $("#drawerPanel").__h = null; $("#drawerPanel").innerHTML = `<div class="loading" style="padding-top:120px">불러오는 중</div>`; }
+    if (dr.hidden) { $("#drawerPanel").__h = null; $("#drawerPanel").innerHTML = SKEL_DRAWER; }
     dr.hidden = false;
     document.body.style.overflow = "hidden";
   } else {

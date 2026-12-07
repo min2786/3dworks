@@ -24,7 +24,7 @@ export default {
     try {
       if (p.startsWith("/api/agent/")) return await agentApi(req, env, url);
       if (p === "/api/login" && req.method === "POST") return await login(req, env);
-      if (p === "/api/logout") return logout(req, env);
+      if (p === "/api/logout") return await logout(req, env);
       if (p.startsWith("/api/") || p.startsWith("/img/")) {
         if (!(await authed(req, env))) return J({ error: "login" }, 401);
         if (p.startsWith("/img/")) return await getImage(env, decodeURIComponent(p.slice(5)));
@@ -48,21 +48,78 @@ function cookie(req, name) {
   return m ? m[1] : null;
 }
 
+// 관리자 비밀번호: 웹에서 바꾸면 D1 settings 에 PBKDF2 해시로 저장되고, 시크릿(ADMIN_PASSWORD)보다 우선한다
+async function getSetting(env, key) {
+  const r = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
+  return r ? JSON.parse(r.value) : null;
+}
+function setSetting(env, key, value) {
+  return env.DB.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .bind(key, JSON.stringify(value));
+}
+async function pbkdf2(pw, saltHex, iter) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
+  const salt = new Uint8Array(saltHex.match(/../g).map((h) => parseInt(h, 16)));
+  return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, key, 256));
+}
+function sameStr(a, b) {  // 길이 같은 문자열을 시간 차이 없이 비교
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+async function checkPassword(env, pw) {
+  pw = String(pw || "");
+  const st = await getSetting(env, "admin_pw");
+  if (st) return sameStr(await pbkdf2(pw, st.salt, st.iter), st.hash);
+  if (!env.ADMIN_PASSWORD) return null;  // 아직 아무 비밀번호도 없음
+  return sameStr(await sha256(pw), await sha256(env.ADMIN_PASSWORD));
+}
+
 async function login(req, env) {
-  if (!env.ADMIN_PASSWORD) return J({ error: "ADMIN_PASSWORD 시크릿이 설정되지 않았어요" }, 500);
   const { password } = await req.json().catch(() => ({}));
-  const ok = (await sha256(String(password || ""))) === (await sha256(env.ADMIN_PASSWORD));
-  if (!ok) return J({ error: "비밀번호가 맞지 않아요" }, 401);
+  const t = nowS();
+  const failKey = "login_fail:" + (req.headers.get("cf-connecting-ip") || "local");  // 접속 주소별로 따로 센다
+  const fail = (await getSetting(env, failKey)) || { n: 0, since: t };
+  if (fail.n >= 5 && t - fail.since < 600) return J({ error: "비밀번호를 여러 번 틀려서 10분 동안 로그인할 수 없어요" }, 429);
+  const ok = await checkPassword(env, password);
+  if (ok === null) return J({ error: "관리자 비밀번호가 아직 없어요. Cloudflare에서 ADMIN_PASSWORD 시크릿을 먼저 설정해 주세요" }, 500);
+  if (!ok) {
+    const f = t - fail.since < 600 ? { n: fail.n + 1, since: fail.since } : { n: 1, since: t };
+    await setSetting(env, failKey, f).run();
+    if (f.n >= 5) return J({ error: "비밀번호를 여러 번 틀려서 10분 동안 로그인할 수 없어요" }, 429);
+    return J({ error: "비밀번호가 맞지 않아요" }, 401);
+  }
   const token = rand(32);
-  const exp = nowS() + 30 * 86400;
-  await env.DB.prepare("INSERT INTO sessions (token, expires) VALUES (?, ?)").bind(token, exp).run();
+  const exp = t + 30 * 86400;
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO sessions (token, expires) VALUES (?, ?)").bind(token, exp),
+    env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(failKey),
+  ]);
   return J({ ok: true }, 200, {
     "set-cookie": `sid3d=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 86400}`,
   });
 }
 
-function logout() {
+async function logout(req, env) {
+  const t = cookie(req, "sid3d");
+  if (t) await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(t).run();
   return J({ ok: true }, 200, { "set-cookie": "sid3d=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0" });
+}
+
+async function changePassword(req, env) {
+  const b = await req.json().catch(() => ({}));
+  const next = String(b.next || "");
+  if (!(await checkPassword(env, b.current))) return J({ error: "지금 비밀번호가 맞지 않아요" }, 400);
+  if (next.length < 8) return J({ error: "새 비밀번호는 8자 이상이어야 해요" }, 400);
+  if (next === String(b.current || "")) return J({ error: "지금 비밀번호와 다른 비밀번호를 입력해 주세요" }, 400);
+  const salt = rand(16), iter = 100000;
+  const keep = cookie(req, "sid3d");
+  await env.DB.batch([
+    setSetting(env, "admin_pw", { salt, iter, hash: await pbkdf2(next, salt, iter), changed: nowS() }),
+    env.DB.prepare("DELETE FROM sessions WHERE token != ?").bind(keep || ""),  // 다른 기기는 모두 로그아웃
+  ]);
+  return J({ ok: true });
 }
 
 async function authed(req, env) {
@@ -186,10 +243,10 @@ async function agentApi(req, env, url) {
 function upsertJob(env, pcId, j, t) {
   const s = (v) => (v === undefined || v === null ? null : typeof v === "string" ? v : JSON.stringify(v));
   const cols = ["id", "pc_id", "app", "scene", "renderer", "status", "result", "expected", "done", "frames", "states",
-    "frame_secs", "outputs", "items", "started", "ended", "updated", "warned", "avg", "eta", "stage", "paused", "camera"];
+    "frame_secs", "outputs", "items", "started", "ended", "updated", "warned", "avg", "eta", "stage", "paused", "camera", "disk"];
   const vals = [`${pcId}.${j.id}`, pcId, j.app, j.scene, j.renderer, j.status, j.result ?? null,
     j.expected ?? null, j.done ?? 0, s(j.frames), j.states ?? null, s(j.frame_secs), s(j.outputs), s(j.items),
-    j.started ?? null, j.ended ?? null, t, j.warned ?? null, j.avg ?? null, j.eta ?? null, s(j.stage), j.paused ? 1 : 0, j.camera || null];
+    j.started ?? null, j.ended ?? null, t, j.warned ?? null, j.avg ?? null, j.eta ?? null, s(j.stage), j.paused ? 1 : 0, j.camera || null, s(j.disk)];
   const upd = cols.slice(2).map((c) => `${c} = excluded.${c}`).join(", ");
   return env.DB.prepare(
     `INSERT INTO jobs (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")}) ON CONFLICT(id) DO UPDATE SET ${upd}`)
@@ -211,18 +268,24 @@ function jobOut(j, full = false) {
     id: j.id, pc_id: j.pc_id, app: j.app, scene: j.scene, renderer: j.renderer, status: j.status, result: j.result,
     expected: j.expected, done: j.done, started: j.started, ended: j.ended, updated: j.updated, warned: j.warned,
     avg: j.avg, eta: j.eta, stage: parse(j.stage), outputs: parse(j.outputs, []), items: parse(j.items, []),
-    paused: !!j.paused, camera: j.camera || null,
+    paused: !!j.paused, camera: j.camera || null, disk: parse(j.disk),
   };
   if (full) Object.assign(o, { frames: parse(j.frames), states: j.states || "", frame_secs: parse(j.frame_secs, []) });
   return o;
 }
 
-const SUMMARY_COLS = "id, pc_id, app, scene, renderer, status, result, expected, done, started, ended, updated, warned, avg, eta, stage, outputs, items, paused, camera";
+const SUMMARY_COLS = "id, pc_id, app, scene, renderer, status, result, expected, done, started, ended, updated, warned, avg, eta, stage, outputs, items, paused, camera, disk";
 
 async function webApi(req, env, url) {
   const p = url.pathname;
   const m = req.method;
   const DB = env.DB;
+
+  if (p === "/api/settings" && m === "GET") {
+    const st = await getSetting(env, "admin_pw");
+    return J({ now: nowS(), password_changed: st ? st.changed : null });
+  }
+  if (p === "/api/settings/password" && m === "POST") return await changePassword(req, env);
 
   if (p === "/api/overview" && m === "GET") {
     const pcs = (await DB.prepare("SELECT * FROM pcs ORDER BY created").all()).results;
@@ -451,6 +514,7 @@ async function cleanup(env) {
   const t = nowS();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(t),
+    env.DB.prepare("DELETE FROM settings WHERE key LIKE 'login_fail:%' AND json_extract(value, '$.since') < ?").bind(t - 3600),
     env.DB.prepare("DELETE FROM pair_codes WHERE expires < ?").bind(t - 86400),
     env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(t - 180 * 86400),
     env.DB.prepare("DELETE FROM images WHERE (key LIKE 'thumb:%' OR key LIKE 'last:%') AND ts < ?").bind(t - 90 * 86400),

@@ -250,7 +250,7 @@ class Monitor:
             "outputs": job["outputs"], "items": job.get("items"), "started": job["started"],
             "ended": job.get("ended"), "warned": job["warned"], "avg": round(avg, 1) if avg else None,
             "eta": self.eta(job), "stage": job.get("stage"), "paused": bool(job.get("paused")),
-            "batch": bool(job.get("batch")), "camera": job.get("camera"),
+            "batch": bool(job.get("batch")), "camera": job.get("camera"), "disk": job.get("disk"),
         })
 
     def latest_output(self, job):
@@ -270,6 +270,14 @@ class Monitor:
         files = mu.frame_files(job["outputs"], job["started"] - 5, min_age=0 if final else 2)
         if not files:
             return
+        sizes = []  # 프레임 파일 평균 크기 → 남은 프레임에 필요한 용량 예측 (디스크 경고)
+        for path in list(files.values())[-20:]:
+            try:
+                sizes.append(os.path.getsize(path))
+            except OSError:
+                pass
+        if sizes:
+            job["frame_mb"] = round(sum(sizes) / len(sizes) / 1024 ** 2, 2)
         have = set(job.get("thumbed", []))
         done = None if final or job["expected"] == 1 else {self.frame_num(job, i) for i in range(job["done"])}
         num = {fr: (self.frame_num(job, 0) if fr is None else fr) for fr in files}
@@ -852,15 +860,26 @@ class Monitor:
 
     def check_disk(self, now):
         limit = self.alerts["disk_warn_gb"]
-        if not limit:
-            return
         drives = {}
         for job in self.jobs.values():
             for o in job["outputs"]:
                 drives.setdefault(mu.drive_root(o), job)
         for root, job in drives.items():
             free = mu.disk_free_gb(root)
-            if free is not None and free < limit and now - self.disk_alerted.get(root, 0) > 6 * 3600:
+            if free is None:
+                continue
+            need = None
+            if job.get("frame_mb") and job["expected"]:
+                need = round(job["frame_mb"] * max(0, job["expected"] - job["done"]) / 1024, 1)
+            disk = {"drive": root.rstrip("/\\"), "free": round(free, 1), "need": need}
+            if disk != job.get("disk"):
+                job["disk"] = disk
+                self.push(job)
+            if need and need > free * 0.95 and now - self.disk_alerted.get(root + "#need", 0) > 6 * 3600:
+                self.disk_alerted[root + "#need"] = now  # 남은 프레임을 다 저장하기에 모자람
+                self.send(f"💾 저장 공간이 모자랄 것 같아요 · {self.pc}\n{root} 남은 {free:.1f}GB, 남은 프레임에 약 {need:.1f}GB 필요\n"
+                          f"렌더링 중: {self.scene(job)}", level="warn", job=job, kind="disk")
+            if limit and free < limit and now - self.disk_alerted.get(root, 0) > 6 * 3600:
                 self.disk_alerted[root] = now
                 self.send(f"💾 디스크 공간 부족 · {self.pc}\n{root} 남은 용량 {free:.1f}GB (기준 {limit}GB)\n"
                           f"렌더링 중: {self.scene(job)}", level="warn", job=job, kind="disk")

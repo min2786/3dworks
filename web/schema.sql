@@ -33,11 +33,13 @@ CREATE TABLE IF NOT EXISTS jobs (
   warned TEXT, avg REAL, eta REAL,
   stage TEXT,              -- JSON: V-Ray 단계/퍼센트
   paused INTEGER,          -- 원격 일시정지 중이면 1
-  camera TEXT              -- 렌더 대기열 작업의 카메라
+  camera TEXT,             -- 렌더 대기열 작업의 카메라
+  disk TEXT                -- JSON: 출력 드라이브 남은 용량·남은 프레임에 필요한 용량 (GB)
 );
 -- 기존 DB 업그레이드 (v1.5.0):
 --   ALTER TABLE pcs ADD COLUMN queue TEXT; ALTER TABLE pcs ADD COLUMN queue_ts INTEGER;
 --   ALTER TABLE jobs ADD COLUMN camera TEXT;
+--   (v1.6.7) ALTER TABLE jobs ADD COLUMN disk TEXT;
 CREATE INDEX IF NOT EXISTS jobs_pc ON jobs(pc_id, started DESC);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,3 +76,8 @@ CREATE TABLE IF NOT EXISTS commands (   -- 웹에서 보낸 원격 명령
   done_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS commands_pc ON commands(pc_id, status);
+
+CREATE TABLE IF NOT EXISTS settings (      -- 웹에서 바꾼 관리자 비밀번호(PBKDF2 해시), 로그인 실패 횟수 등
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
