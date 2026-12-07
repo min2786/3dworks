@@ -1,12 +1,20 @@
 {
-  "name": "SID 렌더 모니터",
-  "short_name": "렌더 모니터",
+  "name": "SID RenderFarm",
+  "short_name": "SID 렌더팜",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#1B1B1B",
-  "theme_color": "#1B1B1B",
+  "background_color": "#181818",
+  "theme_color": "#181818",
   "icons": [
-    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
   ]
 }

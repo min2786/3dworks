@@ -269,10 +269,21 @@ async function webApi(req, env, url) {
   const pjM = p.match(/^\/api\/pcs\/([\w]+)\/jobs$/);
   if (pjM && m === "GET") {  // 렌더링 기록 페이지 (8개씩)
     const page = Math.max(0, Number(url.searchParams.get("page") || 0));
-    const total = (await DB.prepare("SELECT COUNT(*) AS n FROM jobs WHERE pc_id = ?").bind(pjM[1]).first()).n;
-    const jobs = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE pc_id = ? ORDER BY started DESC LIMIT 8 OFFSET ?`)
-      .bind(pjM[1], page * 8).all()).results;
-    return J({ now: nowS(), jobs: jobs.map((j) => jobOut(j)), total, page, per: 8 });
+    const per = Math.min(200, Math.max(1, Number(url.searchParams.get("per") || 8)));  // 내보내기는 한 번에 많이
+    let where = "pc_id = ?";
+    const args = [pjM[1]];
+    const q = String(url.searchParams.get("q") || "").trim();
+    if (q) { where += " AND (scene LIKE ? OR camera LIKE ?)"; args.push(`%${q}%`, `%${q}%`); }
+    const f = url.searchParams.get("filter");  // ok | problem | active
+    if (f === "ok") where += " AND status != 'active' AND result = 'ok'";
+    else if (f === "problem") where += " AND status != 'active' AND result IN ('error','crash','partial','unknown')";
+    else if (f === "active") where += " AND status = 'active'";
+    const since = Number(url.searchParams.get("since") || 0);
+    if (since) { where += " AND started >= ?"; args.push(since); }
+    const total = (await DB.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE ${where}`).bind(...args).first()).n;
+    const jobs = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE ${where} ORDER BY started DESC LIMIT ? OFFSET ?`)
+      .bind(...args, per, page * per).all()).results;
+    return J({ now: nowS(), jobs: jobs.map((j) => jobOut(j)), total, page, per });
   }
 
   const ccM = p.match(/^\/api\/commands\/(\d+)\/cancel$/);
@@ -314,7 +325,9 @@ async function webApi(req, env, url) {
       const jobs = (await DB.prepare(`SELECT ${SUMMARY_COLS} FROM jobs WHERE pc_id = ? ORDER BY started DESC LIMIT 50`).bind(id).all()).results;
       const events = (await DB.prepare("SELECT * FROM events WHERE pc_id = ? ORDER BY ts DESC LIMIT 100").bind(id).all()).results;
       const commands = await recentCommands(DB, id);
-      return J({ now: nowS(), pc: pcOut(pc), jobs: jobs.map((j) => jobOut(j)), events, commands });
+      return J({ now: nowS(), pc: pcOut(pc), jobs: jobs.map((j) => jobOut(j)), events, commands,
+        stats: await dayStats(DB, id, Number(url.searchParams.get("since") || 0) || nowS() - 86400,
+          Math.min(31, Math.max(1, Number(url.searchParams.get("days") || 1)))) });
     }
     if (m === "PATCH") {
       const b = await req.json();
@@ -374,6 +387,23 @@ function fmtDur(sec) {
   sec = Math.max(0, Math.round(sec));
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
   return h ? `${h}시간 ${m}분` : m ? `${m}분` : `${sec}초`;
+}
+
+// 하루 통계 (since = 브라우저 기준 오늘 0시). 전날 같은 구간과 비교값도 함께
+async function dayStats(DB, id, since, days = 1) {
+  const t = nowS();
+  const one = async (a, b) => {
+    const done = (await DB.prepare("SELECT COUNT(*) AS n FROM jobs WHERE pc_id = ? AND status != 'active' AND result = 'ok' AND ended >= ? AND ended < ?")
+      .bind(id, a, b).first()).n;
+    const secs = (await DB.prepare(`SELECT COALESCE(SUM(MIN(COALESCE(ended, ?), ?) - MAX(started, ?)), 0) AS s FROM jobs
+      WHERE pc_id = ? AND started < ? AND COALESCE(ended, ?) > ?`).bind(t, b, a, id, b, t, a).first()).s;
+    const problems = (await DB.prepare("SELECT COUNT(*) AS n FROM jobs WHERE pc_id = ? AND status != 'active' AND result IN ('error','crash','partial') AND ended >= ? AND ended < ?")
+      .bind(id, a, b).first()).n;
+    return { done, secs: Math.max(0, secs || 0), problems };
+  };
+  const today = await one(since, t + 1);
+  const yday = await one(since - days * 86400, since);  // 바로 앞의 같은 길이 기간
+  return { since, ...today, yday };
 }
 
 async function telegram(env, text) {

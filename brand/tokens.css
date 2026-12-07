@@ -23,14 +23,9 @@
   --st-warn: #F5A524;
   --st-error: #E5484D;
 
-  /* 형태: 워드마크의 45도 모서리 컷 */
-  --cut: 10px;
+  /* 형태: 마크의 부드러운 곡선 (모서리 컷은 쓰지 않음) */
+  --radius-card: 16px;
+  --radius-btn: 10px;
   --font-latin: "Saira", "Pretendard", sans-serif;   /* 영문·숫자: 로고처럼 각진 지오메트릭 */
   --font-ko: "Pretendard", "Malgun Gothic", sans-serif;
-}
-
-/* 카드: 's'의 왼쪽 위, 'd'의 오른쪽 아래처럼 모서리를 45도로 자름 */
-.sid-cut {
-  clip-path: polygon(var(--cut) 0, 100% 0, 100% calc(100% - var(--cut)),
-                     calc(100% - var(--cut)) 100%, 0 100%, 0 var(--cut));
 }

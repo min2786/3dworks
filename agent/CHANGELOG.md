@@ -1,5 +1,8 @@
 # 변경 내역
 
+## 1.6.5
+- 새 웹 대시보드(SID RenderFarm)용 정보 추가: 운영체제 이름, GPU 메모리 사용량
+
 ## 1.6.4
 - Windows 로그인 때 "SIDRenderMonitor.vbs · 지정된 경로를 찾을 수 없습니다" 오류 창이 뜨던 문제 수정
   - 설치 프로그램 이전 방식(install_autostart.bat)이 만든 시작프로그램 파일을 설치·실행 때 자동으로 지워요

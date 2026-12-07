@@ -1,17 +1,20 @@
-// 3dworks · SID 렌더링 모니터 대시보드 (빌드 도구 없이 쓰는 순수 JS)
+// SID RenderFarm · 단일 PC 온라인 렌더팜 대시보드 (빌드 도구 없이 쓰는 순수 JS)
+// 화면은 한 단계: 대시보드 한 장 + 렌더링 상세(오른쪽 패널, #/job/<id>)
 "use strict";
 
 const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const main = $("#main");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ic = (name, cls = "") => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const APP = { max: "3ds Max", ae: "After Effects" };
 const RESULT = {
-  ok: ["정상 완료", "ok"], partial: ["중단됨", "warn"], stopped: ["사용자 중지", "warn"],
+  ok: ["정상 완료", "ok"], partial: ["중단됨", "warn"], stopped: ["사용자 중지", ""],
   error: ["오류로 중단", "error"], crash: ["강제 종료", "error"], unknown: ["확인 불가", ""],
 };
 const STATE_NAME = { D: "완료", R: "렌더링 중", Q: "남음", X: "문제", N: "렌더링 안 됨" };
 
-let skew = 0; // 서버 시각 - 브라우저 시각
+let skew = 0;
 const now = () => Date.now() / 1000 + skew;
 const pad = (n) => String(n).padStart(2, "0");
 function fmtDur(sec) {
@@ -20,6 +23,11 @@ function fmtDur(sec) {
   if (h) return `${h}시간 ${m}분`;
   if (m) return `${m}분 ${s}초`;
   return `${s}초`;
+}
+function durBig(sec) {  // 지표용: 2시간 34분 → [["2","시간"],["34","분"]]
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  return h ? `${h}<small>시간</small> ${m}<small>분</small>` : `${m}<small>분</small>`;
 }
 function ago(ts) {
   if (!ts) return "기록 없음";
@@ -31,28 +39,25 @@ function ago(ts) {
 }
 function clock(ts) { const d = new Date(ts * 1000); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
 function stamp(ts) { const d = new Date(ts * 1000); return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${clock(ts)}`; }
+function dayStart(offsetDays = 0) { const d = new Date(); d.setHours(0, 0, 0, 0); return Math.floor(d.getTime() / 1000) - offsetDays * 86400; }
 const base = (p) => String(p || "").split(/[\\/]/).pop();
 const dir = (p) => String(p || "").replace(/[\\/][^\\/]*$/, "");
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
 
-// ------------------------------------------------------------------ 에이전트 최신 버전 (GitHub 릴리스)
+// ------------------------------------------------------------------ PC 앱 최신 버전 (GitHub 릴리스)
 let LATEST = null;
 const vt = (v) => (String(v || "").match(/\d+/g) || []).slice(0, 3).map(Number);
 function isNewer(a, b) { const x = vt(a), y = vt(b); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; }
-fetch("https://api.github.com/repos/min2786/3dworks/releases?per_page=20")
-  .then((r) => r.json())
-  .then((list) => {
-    for (const r of Array.isArray(list) ? list : []) {
-      if (r.draft || r.prerelease || !String(r.tag_name).startsWith("agent-v")) continue;
-      const v = r.tag_name.slice(7);
-      if (!LATEST || isNewer(v, LATEST.v)) LATEST = { v, url: r.html_url };
-    }
-  }).catch(() => {});
-function versionChip(info) {
-  if (!info || !info.agent) return "";
-  const old = LATEST && isNewer(LATEST.v, info.agent);
-  return old ? `<a class="chip warn cut" href="${esc(LATEST.url)}" target="_blank" rel="noopener" title="PC 앱이 자동으로 업데이트돼요 (설정에 따라)">v${esc(info.agent)} → v${esc(LATEST.v)} 업데이트 가능</a>`
-    : `<span class="chip cut">v${esc(info.agent)}</span>`;
-}
+fetch("https://api.github.com/repos/min2786/3dworks/releases?per_page=20").then((r) => r.json()).then((list) => {
+  for (const r of Array.isArray(list) ? list : []) {
+    if (r.draft || r.prerelease || !String(r.tag_name).startsWith("agent-v")) continue;
+    const v = r.tag_name.slice(7);
+    if (!LATEST || isNewer(v, LATEST.v)) LATEST = { v, url: r.html_url };
+  }
+}).catch(() => {});
 
 // ------------------------------------------------------------------ API
 async function api(path, opts = {}) {
@@ -68,6 +73,17 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// ------------------------------------------------------------------ 상태
+const S = {
+  pcId: store.get("sid.pc", null), pcs: [], pc: null, d: null, jobs: null, events: null, job: null,
+  range: store.get("sid.range", "today"), q: "", filter: "", when: "all", pageJobs: 0, pageEv: 0,
+  samples: store.get("sid.samples", []),  // GPU/CPU 사용률 기록 (작은 추이 그래프용)
+};
+const RANGE = { today: [0, 1, "오늘"], week: [6, 7, "7일"], month: [29, 30, "30일"] };
+
+// 바뀐 곳만 다시 그린다 (이미지 깜빡임·입력 중인 칸 보호)
+function put(el, html) { if (el && el.__h !== html) { el.innerHTML = html; el.__h = html; } }
+
 // ------------------------------------------------------------------ 공통 조각
 function jobRemaining(j) {
   if (j.status !== "active" || !j.eta) return null;
@@ -77,439 +93,29 @@ function pct(j) { return j.expected ? Math.min(100, Math.floor((j.done || 0) * 1
 function sceneName(j) {
   const n = base(j.scene) || (j.app === "ae" ? "(저장 안 된 프로젝트)" : "(저장 안 된 씬)");
   const comps = (j.items || []).map((i) => i.name);
-  if (j.camera) return `${n} · 📷 ${j.camera}`;
-  return comps.length ? `${n} · ${comps[0]}${comps.length > 1 ? ` 외 ${comps.length - 1}` : ""}` : n;
-}
-
-// ------------------------------------------------------------------ 렌더링 대기열
-const Q_STATUS = { waiting: ["대기", ""], rendering: ["렌더링 중", "run"], done: ["완료", "ok"], failed: ["실패", "error"],
-  skipped: ["건너뜀", "warn"], stopped: ["중지됨", ""] };
-function queueTasks(q) {
-  return (q && q.files || []).flatMap((f) => f.tasks.filter((t) => t.enabled).map((t) => ({ f, t })));
-}
-function queueState(q) {
-  const tasks = queueTasks(q);
-  const left = tasks.filter((x) => x.t.status === "waiting" || x.t.status === "rendering").length;
-  const done = tasks.filter((x) => x.t.status === "done").length;
-  if (!q || !q.running) return { text: tasks.length ? `대기열 ${tasks.length}건 · 시작 전` : "", cls: "", left, done, total: tasks.length };
-  if (q.paused) return { text: `일시정지 · 남은 ${left}건`, cls: "warn", left, done, total: tasks.length };
-  if (!q.in_window) return { text: `예약 대기 · ${(q.schedule || {}).start || ""} 시작`, cls: "", left, done, total: tasks.length };
-  return { text: `진행 중 · ${done}/${tasks.length}건 완료`, cls: "ok", left, done, total: tasks.length };
-}
-function queueSection(pc) {
-  const q = pc.queue;
-  if (!q || !(q.files || []).length) return "";
-  const st = queueState(q);
-  const ctl = !pc.online ? "" : q.running && !q.paused
-    ? `<button class="btn ghost small" data-cmd="queue_pause" data-pc="${esc(pc.id)}">⏸ 대기열 일시정지</button>`
-    : st.left ? `<button class="btn small" data-cmd="queue_resume" data-pc="${esc(pc.id)}">▶ ${q.paused ? "대기열 다시 시작" : "대기열 시작"}</button>` : "";
-  const mv = (f, d, label) => pc.online
-    ? `<button class="btn ghost small icon" title="${d < 0 ? "위로" : "아래로"}" data-cmd="queue_move" data-pc="${esc(pc.id)}" data-args='${JSON.stringify({ file: f.id, dir: d })}'>${label}</button>` : "";
-  const files = q.files.map((f, i) => {
-    const tasks = f.tasks.filter((t) => t.enabled);
-    const bad = f.scan === "failed" ? "error" : f.warnings && f.warnings.length ? "warn" : "";
-    return `<div class="qfile">
-      <div class="qhead"><span class="qnum num">${i + 1}</span>
-        <div class="qname"><b>${esc(f.name)}</b><div class="dim qpath">${esc(f.path)}</div></div>
-        <span class="qmove">${i > 0 ? mv(f, -1, "▲") : ""}${i < q.files.length - 1 ? mv(f, 1, "▼") : ""}</span></div>
-      ${f.check ? `<div class="qcheck ${bad}">${esc(f.check)}${f.warnings && f.warnings.length > 1 ? ` 외 ${f.warnings.length - 1}건` : ""}</div>` : ""}
-      ${tasks.length ? `<div class="qtasks">${tasks.map((t) => {
-        const [lbl, cls] = Q_STATUS[t.status] || [t.status, ""];
-        const link = t.job && t.status !== "waiting" ? `href="#/job/${esc(pc.id)}.${esc(t.job)}"` : "";
-        return `<a class="qtask" ${link}><span class="chip ${cls} cut">${lbl}</span>
-          <span class="qcam">📷 ${esc(t.camera || "현재 뷰")}</span><span class="dim num">${esc(t.frames)}</span>
-          ${t.eta ? `<span class="dim">약 ${fmtDur(t.eta)}</span>` : ""}
-          ${t.message ? `<span class="qmsg dim">${esc(t.message)}</span>` : ""}</a>`;
-      }).join("")}</div>` : `<div class="dim qempty">렌더링할 카메라가 체크되지 않았어요</div>`}
-    </div>`;
-  }).join("");
-  return `<div class="section-title"><h2>렌더링 대기열</h2>
-      <span style="display:flex;gap:8px;align-items:center">${st.text ? `<span class="chip ${st.cls} cut">${esc(st.text)}</span>` : ""}${ctl}</span></div>
-    <div class="card cut qcard">${files}
-      <div class="dim qnote">항목 추가·카메라·프레임 편집은 PC의 트레이 아이콘 → '렌더링 대기열…'에서 해요.</div></div>`;
+  return comps.length && !j.camera ? `${n} · ${comps[0]}${comps.length > 1 ? ` 외 ${comps.length - 1}` : ""}` : n;
 }
 function statusChip(j, pcOnline = true) {
-  if (j.status === "active" && !pcOnline) return `<span class="chip error cut">PC 연결 끊김</span>`;
+  if (j.status === "active" && !pcOnline) return `<span class="chip error">PC 연결 끊김</span>`;
   if (j.status === "active") {
-    if (j.paused) return `<span class="chip warn cut">⏸ 일시정지됨</span>`;
-    if (j.warned) return `<span class="chip warn cut">멈춤 의심</span>`;
-    return `<span class="chip run cut"><i class="dot run"></i>렌더링 중</span>`;
+    if (j.paused) return `<span class="chip warn">${ic("pause")}일시정지</span>`;
+    if (j.warned) return `<span class="chip warn">${ic("alert")}멈춤 의심</span>`;
+    return `<span class="chip run"><i class="dot run"></i>렌더링 중</span>`;
   }
   const [t, c] = RESULT[j.result] || ["종료", ""];
-  return `<span class="chip ${c} cut">${t}</span>`;
-}
-function progressText(j) {
-  const p = pct(j), rem = jobRemaining(j);
-  const parts = [];
-  if (j.expected === 1) parts.push("단일 이미지");
-  else if (j.expected) parts.push(`<span class="num">${j.done || 0}/${j.expected}</span> 프레임 · <span class="num">${p}%</span>`);
-  else parts.push(`<span class="num">${j.done || 0}</span> 프레임`);
-  if (j.status === "active") {
-    parts.push(`경과 ${fmtDur(now() - j.started)}`);
-    if (rem != null && j.expected > 1 && !j.warned) parts.push(`남은 약 ${fmtDur(rem)} · <span class="num">${clock(now() + rem)}</span> 완료 예정`);
-  } else if (j.ended) {
-    parts.push(`소요 ${fmtDur(j.ended - j.started)}`);
-    parts.push(`${stamp(j.ended)} 종료`);
-  }
-  return parts.join(" · ");
+  return `<span class="chip ${c}">${c === "ok" ? ic("check") : ""}${t}</span>`;
 }
 function barClass(j) {
   if (j.status === "active") return j.warned ? "warn" : "";
-  return j.result === "ok" ? "" : j.result === "error" || j.result === "crash" ? "error" : "warn";
+  return j.result === "ok" ? "done" : j.result === "error" || j.result === "crash" ? "error" : "warn";
 }
 function warnText(w) {
-  return w === "idle" ? "CPU 사용이 멈춘 상태예요. 오류 창이 떠 있는지 확인해 주세요."
+  return w === "idle" ? "CPU 사용이 멈춘 상태예요. PC에 오류 창이 떠 있는지 확인해 주세요."
     : "새 프레임이 한동안 나오지 않고 있어요.";
 }
-const shotLabel = () => "렌더링 창";
-// 화면은 렌더링 중일 때만 렌더링 창(프레임 버퍼 + 진행 창)을 보여준다. 대기 중이거나 예전 전체 화면 캡처는 숨김
-function liveShot(pc, job) {  // job: 지금 렌더링 중인 작업 (없으면 대기 중)
+function liveShot(pc, job) {
   return !!(pc.shot_ts && job && pc.online && (pc.info || {}).shot_kind === "render" && pc.shot_ts >= (job.started || 0) - 5);
 }
-function shotEmpty(pc, rendering) {
-  if (!pc.online) return "오프라인";
-  if (!rendering) return "대기 중 · 렌더링이 시작되면 렌더링 창과 진행 창을 보여줘요";
-  return "렌더링 창을 찾는 중… (백그라운드 대기열 렌더링은 화면이 없어요)";
-}
-function remoteBtn(pc, small = true) {
-  return pc.remote_url
-    ? `<a class="btn ghost ${small ? "small" : ""}" href="${esc(pc.remote_url)}" target="_blank" rel="noopener">SID Remote ↗</a>`
-    : "";
-}
-function timeline(events, pcs) {
-  if (!events.length) return `<div class="empty-note">아직 기록이 없어요.</div>`;
-  const pcName = (id) => (pcs || []).find((p) => p.id === id)?.name;
-  return `<ul class="timeline">${events.map((e) => {
-    const lines = String(e.body || "").split("\n").filter(Boolean);
-    const title = esc(e.title || "").replace(/ · [^·]*$/, "");
-    const t = e.job_id ? `<a class="title" href="#/job/${esc(e.job_id)}">${title}</a>` : `<span class="title">${title}</span>`;
-    return `<li><i class="lv ${esc(e.level)}"></i><span class="when num">${stamp(e.ts)}</span>
-      <div>${pcs && pcName(e.pc_id) ? `<span class="dim">${esc(pcName(e.pc_id))} · </span>` : ""}${t}
-      ${lines.length ? `<div class="body">${esc(lines.join("\n"))}</div>` : ""}</div></li>`;
-  }).join("")}</ul>`;
-}
-function lightbox(src, cap) {
-  const lb = $("#lightbox");
-  $("img", lb).src = src;
-  $(".lb-cap", lb).textContent = cap || "";
-  lb.hidden = false;
-}
-$("#lightbox").addEventListener("click", () => { $("#lightbox").hidden = true; });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") { $("#lightbox").hidden = true; closeModal(); } });
-document.addEventListener("click", (e) => {
-  const z = e.target.closest("[data-zoom]");
-  if (z) { e.preventDefault(); lightbox(z.dataset.zoom, z.dataset.cap); }
-});
-
-// ------------------------------------------------------------------ 페이지 나누기 (8개씩)
-const PAGE = {};
-function pager(key, d) {
-  const pages = Math.max(1, Math.ceil((d.total || 0) / (d.per || 8)));
-  if (pages <= 1) return "";
-  const p = d.page || 0;
-  return `<div class="pager">
-    <button class="btn ghost small" data-page-key="${key}" data-page="${p - 1}" ${p <= 0 ? "disabled" : ""}>‹ 이전</button>
-    <span class="num dim">${p + 1} / ${pages}</span>
-    <button class="btn ghost small" data-page-key="${key}" data-page="${p + 1}" ${p >= pages - 1 ? "disabled" : ""}>다음 ›</button></div>`;
-}
-document.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-page-key]");
-  if (!b || b.disabled) return;
-  PAGE[b.dataset.pageKey] = Math.max(0, Number(b.dataset.page));
-  tick();
-});
-
-// ------------------------------------------------------------------ 원격 제어 버튼
-const CONFIRM = {
-  stop: "렌더링을 종료할까요?\n지금까지 저장된 프레임은 그대로 남아요.",
-  start: "지금 3ds Max에 열려 있는 씬을 현재 렌더링 설정으로 렌더링할까요?\nPC에서 작업 중이면 렌더링하는 동안 Max를 쓸 수 없어요.",
-  continue: "이어서 렌더링할까요?\n같은 씬이 Max에 열려 있어야 하고, 이미 저장된 프레임은 건너뛰어요.",
-  rerender: "After Effects 백그라운드 렌더링을 다시 시작할까요?",
-};
-function cmdBtn(action, label, pcId, jobId, cls = "ghost") {
-  return `<button class="btn ${cls}" data-cmd="${action}" data-pc="${esc(pcId)}" data-job="${esc(jobId || "")}">${label}</button>`;
-}
-function jobControls(j, pc) {
-  if (!pc || !pc.online) return "";
-  if (j.status === "active") {
-    return (j.paused ? cmdBtn("resume", "▶ 재개", pc.id, j.id, "") : cmdBtn("pause", "⏸ 일시정지", pc.id, j.id))
-      + cmdBtn("stop", "⏹ 렌더링 종료", pc.id, j.id, "danger");
-  }
-  if (j.result !== "ok" && j.app === "max") return cmdBtn("continue", "↻ 이어서 렌더링", pc.id, j.id, "");
-  if (j.app === "ae") return cmdBtn("rerender", "↻ 다시 렌더링", pc.id, j.id);
-  return "";
-}
-function cmdStatus(cmds, jobId) {
-  const c = (cmds || []).find((x) => !jobId || !x.job_id || x.job_id === jobId);
-  if (!c || now() - (c.done_at || c.created) > 300) return "";
-  const map = { pending: ["⏳", "PC에 전달하는 중…", ""], sent: ["⏳", "PC가 처리하는 중…", ""],
-    done: ["✅", c.result || "완료", "ok"], failed: ["❌", c.result || "실패", "error"],
-    expired: ["⌛", "PC가 응답하지 않아 취소됐어요", "error"] };
-  if (c.status === "needs_choice") {
-    let info = {};
-    try { info = JSON.parse(c.result || "{}"); } catch {}
-    const a = (pol) => `data-cmd="start" data-pc="${esc(c.pc_id || "")}" data-args='${JSON.stringify({ exists: pol })}'`;
-    return `<div class="choice cut">
-      <div><b>⚠️ 출력 폴더에 기존 렌더링 파일이 ${info.count || ""}개 있어요.</b>
-        <div class="dim" style="font-size:12px;word-break:break-all">${esc(info.dir || "")}</div>
-        <div class="dim" style="font-size:12px">어떻게 할까요?</div></div>
-      <div class="controls">
-        <button class="btn" ${a("backup")}>백업 후 새로 렌더링</button>
-        <button class="btn ghost" ${a("skip")}>기존 프레임 건너뛰기</button>
-        <button class="btn ghost" ${a("overwrite")}>덮어쓰기</button>
-        <button class="btn ghost" data-cancel-cmd="${c.id}">취소</button>
-      </div></div>`;
-  }
-  if (c.status === "cancelled") return "";
-  const [icon, text, cls] = map[c.status] || ["", c.status, ""];
-  return `<div class="cmdline ${cls} cut">${icon} 원격 ${esc(c.label)} · ${esc(text)}</div>`;
-}
-document.addEventListener("click", async (e) => {
-  const cc = e.target.closest("[data-cancel-cmd]");
-  if (cc) { await api(`/api/commands/${cc.dataset.cancelCmd}/cancel`, { method: "POST" }); tick(); return; }
-  const b = e.target.closest("[data-cmd]");
-  if (!b) return;
-  const action = b.dataset.cmd;
-  const args = b.dataset.args ? JSON.parse(b.dataset.args) : null;
-  if (!args && CONFIRM[action] && !confirm(CONFIRM[action])) return;
-  if (args && args.exists === "overwrite" && !confirm("기존 렌더링 파일을 덮어쓸까요? 되돌릴 수 없어요.")) return;
-  b.disabled = true;
-  try {
-    await api(`/api/pcs/${b.dataset.pc}/commands`, { method: "POST", body: { action, job_id: b.dataset.job || null, args } });
-    tick();
-  } catch (err) {
-    if (err.message !== "login") alert(err.message);
-    b.disabled = false;
-  }
-});
-
-// ------------------------------------------------------------------ 로그인
-function showLogin() {
-  stopTimer();
-  $("#logout").hidden = true;
-  main.innerHTML = `<form class="login cut" id="loginForm">
-    <div class="logo"><img src="/sid_mark.png" alt=""><img src="/sid_wordmark_white.png" alt="SID"></div>
-    <div class="field"><label for="pw">관리자 비밀번호</label><input id="pw" type="password" autocomplete="current-password" autofocus></div>
-    <div class="err" id="loginErr"></div>
-    <button class="btn" style="width:100%;justify-content:center">로그인</button></form>`;
-  $("#loginForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      await api("/api/login", { method: "POST", body: { password: $("#pw").value } });
-      route();
-    } catch (err) { if (err.message !== "login") $("#loginErr").textContent = err.message; else $("#loginErr").textContent = "비밀번호가 맞지 않아요"; }
-  });
-}
-$("#logout").addEventListener("click", async () => { await fetch("/api/logout"); showLogin(); });
-
-// ------------------------------------------------------------------ 라우터 + 자동 갱신
-let timer = null, view = null, viewKey = "";
-function stopTimer() { clearTimeout(timer); timer = null; }
-async function tick() {
-  stopTimer();
-  try {
-    await view();
-    $("#synced").textContent = `${clock(now())} 갱신`;
-    $("#logout").hidden = false;
-  } catch (e) {
-    if (e.message === "login") return;
-    console.error(e);
-    $("#synced").textContent = `연결 오류: ${e.message}`;
-  }
-  timer = setTimeout(tick, document.hidden ? 30000 : 5000);
-}
-function route() {
-  for (const k in PAGE) delete PAGE[k];
-  const h = location.hash || "#/";
-  let m;
-  if ((m = h.match(/^#\/pc\/(\w+)/))) { viewKey = h; view = (() => { let first = true; return async () => { await pcView(m[1], first); first = false; }; })(); }
-  else if ((m = h.match(/^#\/job\/([\w.\-]+)/))) { viewKey = h; view = () => jobView(m[1]); }
-  else { viewKey = "#/"; view = overview; }
-  main.innerHTML = `<div class="loading">불러오는 중…</div>`;
-  window.scrollTo(0, 0);
-  tick();
-}
-window.addEventListener("hashchange", route);
-document.addEventListener("visibilitychange", () => { if (!document.hidden && view) tick(); });
-
-// ------------------------------------------------------------------ 전체 현황
-async function overview() {
-  const [d, ev] = await Promise.all([api("/api/overview"), api(`/api/events?page=${PAGE.ov_ev || 0}`)]);
-  const online = d.pcs.filter((p) => p.online).length;
-  const running = d.pcs.reduce((n, p) => n + p.active.length, 0);
-  const probs = d.pcs.reduce((n, p) => n + p.problems24h, 0);
-  main.innerHTML = `
-    <div class="summary">
-      <div class="stat cut"><div class="label">PC</div><div class="value">${d.pcs.length}<span class="dim" style="font-size:16px"> · 온라인 ${online}</span></div></div>
-      <div class="stat cut"><div class="label">렌더링 중</div><div class="value" style="color:var(--sid-yellow)">${running}</div></div>
-      <div class="stat cut ${probs ? "hot" : ""}"><div class="label">최근 24시간 문제</div><div class="value">${probs}</div></div>
-    </div>
-    <div class="pcs">${d.pcs.map(pcCard).join("")}
-      <div class="pc add cut" id="addPc"><span class="plus">+</span><b>PC 추가</b><span class="faint" style="font-size:13px">렌더링·작업 PC를 연결해요</span></div>
-    </div>
-    <div class="section-title"><h2>최근 기록</h2></div>
-    <div class="card cut">${timeline(ev.events, d.pcs)}${pager("ov_ev", ev)}</div>`;
-  $("#addPc").addEventListener("click", openAddPc);
-}
-
-function pcCard(pc) {
-  const info = pc.info || {};
-  const j = pc.active[0];
-  const shot = liveShot(pc, j)
-    ? `<div class="shot" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt="" loading="lazy">`
-    : `<div class="shot"><div class="empty">${shotEmpty(pc, !!j)}</div>`;
-  let body;
-  if (j) {
-    body = `<a href="#/job/${esc(j.id)}" style="display:flex;flex-direction:column;gap:8px">
-      <div class="jobline"><span class="chip cut">${APP[j.app] || j.app}</span><span class="scene">${esc(sceneName(j))}</span></div>
-      <div class="bar ${barClass(j)}"><i style="width:${pct(j) ?? 0}%"></i></div>
-      <div class="meta">${progressText(j)}</div></a>
-      ${!pc.online ? `<div class="alert error cut">🚨 렌더링 중에 PC 신호가 끊겼어요 (${ago(pc.last_seen)})</div>` : j.warned ? `<div class="alert cut">⚠️ ${warnText(j.warned)}</div>` : ""}
-      ${pc.active.length > 1 ? `<div class="meta">외 ${pc.active.length - 1}건 렌더링 중</div>` : ""}`;
-  } else if (pc.last) {
-    const l = pc.last;
-    body = `<div class="meta">대기 중</div>
-      <a href="#/job/${esc(l.id)}" class="jobline">${statusChip(l)}<span class="scene">${esc(sceneName(l))}</span><span class="dim" style="white-space:nowrap">${ago(l.ended)}</span></a>`;
-  } else {
-    body = `<div class="meta">아직 렌더링 기록이 없어요.</div>`;
-  }
-  const cpu = info.cpu != null ? `CPU <span class="num">${Math.round(info.cpu)}%</span>` : "";
-  const ram = info.ram ? ` · RAM <span class="num">${info.ram.used}/${info.ram.total}GB</span>` : "";
-  return `<div class="pc cut">
-    ${shot}
-      <span class="badge"><i class="dot ${pc.online ? (j ? "run" : "on") : ""}"></i>${pc.online ? (j ? "렌더링 중" : "온라인") : `오프라인 · ${ago(pc.last_seen)}`}</span>
-      ${liveShot(pc, j) ? `<span class="age">${shotLabel(info)} ${ago(pc.shot_ts)}</span>` : ""}
-    </div>
-    <div class="pc-body">
-      <div class="pc-name"><b>${esc(pc.name)}</b><span style="display:flex;gap:6px">${queueState(pc.queue).left ? `<a class="chip cut" href="#/pc/${pc.id}">대기열 ${queueState(pc.queue).left}건</a>` : ""}${pc.problems24h ? `<span class="chip warn cut">문제 ${pc.problems24h}</span>` : ""}${LATEST && info.agent && isNewer(LATEST.v, info.agent) ? versionChip(info) : ""}</span></div>
-      ${body}
-    </div>
-    <div class="pc-foot"><span class="dim">${cpu}${ram}</span>
-      <span class="acts">${remoteBtn(pc)}<a class="btn ghost small" href="#/pc/${pc.id}">자세히</a></span></div>
-  </div>`;
-}
-
-// ------------------------------------------------------------------ PC 추가 (연결 코드)
-function closeModal() { const m = $("#modal"); m.hidden = true; m.innerHTML = ""; }
-function openAddPc() {
-  const m = $("#modal");
-  m.innerHTML = `<form class="box cut" id="pairForm">
-    <h2>PC 추가</h2>
-    <div class="field"><label>PC 이름</label><input id="pcName" placeholder="예: 작업1 (렌더링)" autofocus></div>
-    <div class="err" id="pairErr"></div>
-    <div class="actions"><button type="button" class="btn ghost" data-close>취소</button><button class="btn">연결 코드 만들기</button></div>
-  </form>`;
-  m.hidden = false;
-  m.onclick = (e) => { if (e.target === m || e.target.closest("[data-close]")) closeModal(); };
-  $("#pairForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const r = await api("/api/pcs/pair", { method: "POST", body: { name: $("#pcName").value } });
-      m.innerHTML = `<div class="box cut"><h2>연결 코드</h2>
-        <div class="code">${r.code}</div>
-        <div class="dim" style="text-align:center;font-size:13px">10분 동안 유효 (<span id="cd"></span>)</div>
-        <ol class="steps">
-          <li>연결할 PC에 SID Render Monitor 에이전트를 설치해요.</li>
-          <li><code>config.toml</code>의 <code>[cloud]</code> 항목에 <code>url = "${esc(location.origin)}"</code> 를 넣어요.</li>
-          <li>에이전트 폴더에서 <code>start_agent.bat --pair ${r.code}</code> 를 실행해요.</li>
-        </ol>
-        <div class="actions"><button class="btn" data-close>확인</button></div></div>`;
-      const cd = () => { const s = Math.max(0, r.expires - now()); const el = $("#cd"); if (el) { el.textContent = `${Math.floor(s / 60)}:${pad(Math.floor(s % 60))}`; if (s > 0) setTimeout(cd, 1000); } };
-      cd();
-    } catch (err) { if (err.message !== "login") $("#pairErr").textContent = err.message; }
-  });
-}
-
-// ------------------------------------------------------------------ PC 상세
-async function pcView(id, first) {
-  const [d, pj, pe] = await Promise.all([api(`/api/pcs/${id}`), api(`/api/pcs/${id}/jobs?page=${PAGE.pc_jobs || 0}`),
-    api(`/api/events?pc=${id}&page=${PAGE.pc_ev || 0}`)]);
-  const pc = d.pc, info = pc.info || {};
-  if (first) {
-    main.innerHTML = `
-      <div class="crumb"><a href="#/">전체 현황</a> › PC</div>
-      <div class="headline"><div><h1 id="pcTitle"></h1><div class="chips" id="pcChips"></div></div>
-        <div id="pcRemote"></div></div>
-      <div class="cols"><div id="pcShot"></div><div class="card cut" id="pcSys"></div></div>
-      <div id="pcActive"></div>
-      <div id="pcQueue"></div>
-      <div class="section-title"><h2>렌더링 기록</h2></div><div class="card cut" id="pcJobs"></div>
-      <div class="section-title"><h2>이벤트 타임라인</h2></div><div class="card cut" id="pcEvents"></div>
-      <div class="section-title"><h2>설정</h2></div>
-      <form class="card cut" id="pcForm">
-        <div class="cols even" style="margin:0">
-          <div class="field"><label>PC 이름</label><input name="name" value="${esc(pc.name)}"></div>
-          <div class="field"><label>SID Remote 접속 주소</label><input name="remote_url" placeholder="https://…" value="${esc(pc.remote_url || "")}"></div>
-        </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-          <button type="button" class="btn danger small" id="pcDel">PC 삭제</button>
-          <span><span class="dim" id="pcSaved" style="font-size:13px;margin-right:8px"></span><button class="btn">저장</button></span>
-        </div>
-      </form>`;
-    $("#pcForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const f = new FormData(e.target);
-      await api(`/api/pcs/${id}`, { method: "PATCH", body: { name: f.get("name"), remote_url: f.get("remote_url") } });
-      $("#pcSaved").textContent = "저장했어요";
-      tick();
-    });
-    $("#pcDel").addEventListener("click", async () => {
-      if (!confirm(`'${pc.name}' PC와 모든 렌더링 기록을 삭제할까요? 되돌릴 수 없어요.`)) return;
-      await api(`/api/pcs/${id}`, { method: "DELETE" });
-      location.hash = "#/";
-    });
-  }
-  $("#pcTitle").textContent = pc.name;
-  $("#pcChips").innerHTML = `<span class="chip ${pc.online ? "ok" : ""} cut"><i class="dot ${pc.online ? "on" : ""}"></i>${pc.online ? "온라인" : "오프라인"}</span>
-    <span class="chip cut">마지막 신호 ${ago(pc.last_seen)}</span>${info.hostname ? `<span class="chip cut">${esc(info.hostname)}</span>` : ""}`;
-  const idle = !d.jobs.some((j) => j.status === "active");
-  const canStart = pc.online && idle && (info.apps || {}).max;
-  $("#pcRemote").innerHTML = `<div class="controls">${canStart ? cmdBtn("start", "▶ 열린 씬 렌더링 시작", pc.id, "", "") : ""}${remoteBtn(pc, false)}</div>`
-    + (pc.remote_url ? "" : `<div class="dim" style="font-size:12px;margin-top:6px;text-align:right">SID Remote 주소를 설정에서 입력하면 바로가기가 생겨요</div>`)
-    + cmdStatus(d.commands);
-  const activeJob = d.jobs.find((j) => j.status === "active");
-  const rendering = !!activeJob;
-  $("#pcShot").innerHTML = liveShot(pc, activeJob)
-    ? `<div class="shot cut" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="${esc(pc.name)} · ${stamp(pc.shot_ts)}"><img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt=""><span class="age">${shotLabel(info)} ${stamp(pc.shot_ts)} · ${ago(pc.shot_ts)}</span></div>`
-    : `<div class="shot cut"><div class="empty">${shotEmpty(pc, rendering)}</div></div>`;
-  $("#pcSys").innerHTML = sysCard(info);
-  $("#pcActive").innerHTML = d.jobs.filter((j) => j.status === "active").map((j) => `
-    <div class="section-title"><h2>지금 렌더링 중</h2><a class="btn small" href="#/job/${esc(j.id)}">렌더링 상세 →</a></div>
-    <a class="card cut" href="#/job/${esc(j.id)}" style="display:flex;flex-direction:column;gap:10px">
-      <div class="jobline">${statusChip(j)}<span class="chip cut">${APP[j.app] || j.app}</span><span class="scene">${esc(sceneName(j))}</span></div>
-      <div class="bar big ${barClass(j)}"><i style="width:${pct(j) ?? 0}%"></i></div>
-      <div class="meta">${progressText(j)}</div>
-      ${j.warned ? `<div class="alert cut">⚠️ ${warnText(j.warned)}</div>` : ""}</a>`).join("");
-  $("#pcQueue").innerHTML = queueSection(pc);
-  $("#pcJobs").innerHTML = jobsTable(pj.jobs) + pager("pc_jobs", pj);
-  $("#pcEvents").innerHTML = timeline(pe.events) + pager("pc_ev", pe);
-}
-
-function sysCard(info) {
-  const meter = (label, v, txt) => `<div class="meter"><span class="dim">${label}</span><div class="bar ${v > 90 ? "error" : v > 75 ? "warn" : ""}"><i style="width:${Math.min(100, v || 0)}%"></i></div><span class="num">${txt}</span></div>`;
-  let h = `<h3>시스템</h3>`;
-  if (info.cpu != null) h += meter("CPU", info.cpu, `${Math.round(info.cpu)}%`);
-  if (info.ram) h += meter("RAM", info.ram.used * 100 / info.ram.total, `${info.ram.used}/${info.ram.total}GB`);
-  for (const g of info.gpus || []) h += meter("GPU", g.util, `${g.util}% · ${g.temp}°C`);
-  for (const dk of info.disks || []) h += meter(esc(dk.drive), 100 - dk.free * 100 / dk.total, `${Math.round(dk.free)}GB 남음`);
-  const apps = info.apps || {};
-  h += `<dl class="kv" style="margin-top:14px">
-    <dt>3ds Max</dt><dd>${apps.max ? `<span class="chip ok cut">실행 중</span>` : `<span class="chip cut">꺼짐</span>`}</dd>
-    <dt>After Effects</dt><dd>${apps.ae ? `<span class="chip ok cut">실행 중</span>` : `<span class="chip cut">꺼짐</span>`}</dd>
-    ${info.agent ? `<dt>PC 앱 버전</dt><dd>${versionChip(info)}</dd>` : ""}</dl>`;
-  return h;
-}
-
-function jobsTable(jobs) {
-  if (!jobs.length) return `<div class="empty-note">렌더링 기록이 없어요.</div>`;
-  return `<table class="list"><thead><tr><th>시작</th><th>프로그램</th><th>씬</th><th>프레임</th><th>소요</th><th>결과</th></tr></thead><tbody>
-    ${jobs.map((j) => `<tr class="link" onclick="location.hash='#/job/${esc(j.id)}'">
-      <td class="num">${stamp(j.started)}</td><td>${APP[j.app] || esc(j.app)}</td><td>${esc(sceneName(j))}</td>
-      <td class="num">${j.expected === 1 ? "1장" : `${j.done || 0}/${j.expected ?? "?"}`}</td>
-      <td>${fmtDur((j.ended || now()) - j.started)}</td><td>${statusChip(j)}</td></tr>`).join("")}</tbody></table>`;
-}
-
-// ------------------------------------------------------------------ 렌더링 상세 / 리포트
 function frameNumbers(j) {
   const f = j.frames;
   if (Array.isArray(f)) return f;
@@ -520,143 +126,694 @@ function frameNumbers(j) {
   }
   return Array.from({ length: j.expected || (j.states || "").length || 0 }, (_, i) => i + 1);
 }
+function frameStates(j, n) {
+  let st = (j.states || "").padEnd(n, j.status === "active" ? "Q" : "N").slice(0, n);
+  if (j.status !== "active") st = st.replace(/[QR]/g, "N");
+  return st;
+}
 function frameSpecText(j) {
   const f = j.frames;
   if (j.expected === 1) return "단일 이미지";
-  if (f && f.start != null) return `${f.start}~${f.end}${f.nth > 1 ? ` · ${f.nth}프레임마다` : ""} → ${j.expected}장`;
+  if (f && f.start != null) return `${f.start}~${f.end}${f.nth > 1 ? `, ${f.nth}프레임마다` : ""} (${j.expected}장)`;
   if (Array.isArray(f)) return `지정 프레임 ${f.length}장`;
   return j.expected ? `${j.expected}프레임` : "";
 }
 
-async function jobView(id) {
+// ------------------------------------------------------------------ 라이트박스 · 모달
+function lightbox(src, cap) { const lb = $("#lightbox"); $("img", lb).src = src; $(".lb-cap", lb).textContent = cap || ""; lb.hidden = false; }
+$("#lightbox").addEventListener("click", () => { $("#lightbox").hidden = true; });
+function closeModal() { const m = $("#modal"); m.hidden = true; m.innerHTML = ""; }
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (!$("#lightbox").hidden) { $("#lightbox").hidden = true; return; }
+    if (!$("#modal").hidden) { closeModal(); return; }
+    if (!$("#drawer").hidden) { location.hash = "#/"; }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#search").focus(); }
+});
+document.addEventListener("click", (e) => {
+  const z = e.target.closest("[data-zoom]");
+  if (z) { e.preventDefault(); lightbox(z.dataset.zoom, z.dataset.cap); return; }
+  const j = e.target.closest("[data-job-open]");
+  const inner = e.target.closest("button, a");
+  if (j && (!inner || inner === j)) location.hash = `#/job/${j.dataset.jobOpen}`;
+});
+
+// ------------------------------------------------------------------ 원격 명령
+const CONFIRM = {
+  stop: "렌더링을 종료할까요?\n지금까지 저장된 프레임은 그대로 남아요.",
+  start: "지금 3ds Max에 열려 있는 씬을 현재 렌더링 설정으로 렌더링할까요?\nPC에서 작업 중이면 렌더링하는 동안 Max를 쓸 수 없어요.",
+  continue: "이어서 렌더링할까요?\n같은 씬이 Max에 열려 있어야 하고, 이미 저장된 프레임은 건너뛰어요.",
+  rerender: "After Effects 백그라운드 렌더링을 다시 시작할까요?",
+};
+function cmdBtn(action, label, jobId, cls = "ghost", icon = "") {
+  return `<button class="btn ${cls}" data-cmd="${action}" data-job="${esc(jobId || "")}" ${cls.includes("icon") ? `aria-label="${esc(label)}" title="${esc(label)}"` : ""}>${icon ? ic(icon) : ""}${cls.includes("icon") ? "" : label}</button>`;
+}
+function jobControls(j, pc, compact = false) {
+  if (!pc || !pc.online) return "";
+  if (j.status === "active") {
+    const c = compact ? "icon " : "";
+    return (j.paused ? cmdBtn("resume", "재개", j.id, `${c}play`, "play") : cmdBtn("pause", "일시정지", j.id, `${c}ghost`, "pause"))
+      + cmdBtn("stop", "렌더링 종료", j.id, `${c}danger`, "stop");
+  }
+  if (j.result !== "ok" && j.app === "max") return cmdBtn("continue", "이어서 렌더링", j.id, "", "resume");
+  if (j.app === "ae") return cmdBtn("rerender", "다시 렌더링", j.id, "ghost", "resume");
+  return "";
+}
+function cmdStatus(cmds, jobId) {
+  const c = (cmds || []).find((x) => !jobId || !x.job_id || x.job_id === jobId);
+  if (!c || now() - (c.done_at || c.created) > 300) return "";
+  if (c.status === "needs_choice") {
+    let info = {};
+    try { info = JSON.parse(c.result || "{}"); } catch {}
+    const a = (pol) => `data-cmd="start" data-args='${JSON.stringify({ exists: pol })}'`;
+    return `<div class="choice"><div><b>출력 폴더에 기존 렌더링 파일이 ${info.count || ""}개 있어요. 어떻게 할까요?</b>
+        <div class="dim" style="font-size:12px;overflow-wrap:anywhere">${esc(info.dir || "")}</div></div>
+      <div class="ctl"><button class="btn" ${a("backup")}>백업하고 새로 렌더링</button>
+        <button class="btn ghost" ${a("skip")}>기존 프레임 건너뛰기</button>
+        <button class="btn ghost" ${a("overwrite")}>덮어쓰기</button>
+        <button class="btn ghost" data-cancel-cmd="${c.id}">취소</button></div></div>`;
+  }
+  if (c.status === "cancelled") return "";
+  const map = { pending: ["clock", "PC에 전달하는 중", ""], sent: ["clock", "PC가 처리하는 중", ""],
+    done: ["check", c.result || "완료", "ok"], failed: ["alert", c.result || "실패", "error"],
+    expired: ["alert", "PC가 응답하지 않아 취소됐어요", "error"] };
+  const [icon, text, cls] = map[c.status] || ["info", c.status, ""];
+  return `<div class="cmdline ${cls}">${ic(icon)}<span>원격 ${esc(c.label)}: ${esc(text)}</span></div>`;
+}
+document.addEventListener("click", async (e) => {
+  const cc = e.target.closest("[data-cancel-cmd]");
+  if (cc) { await api(`/api/commands/${cc.dataset.cancelCmd}/cancel`, { method: "POST" }); tick(); return; }
+  const b = e.target.closest("[data-cmd]");
+  if (!b || !S.pc) return;
+  const action = b.dataset.cmd;
+  const args = b.dataset.args ? JSON.parse(b.dataset.args) : null;
+  if (!args && CONFIRM[action] && !confirm(CONFIRM[action])) return;
+  if (args && args.exists === "overwrite" && !confirm("기존 렌더링 파일을 덮어쓸까요? 되돌릴 수 없어요.")) return;
+  b.disabled = true;
+  try {
+    await api(`/api/pcs/${S.pc.id}/commands`, { method: "POST", body: { action, job_id: b.dataset.job || null, args } });
+    tick();
+  } catch (err) {
+    if (err.message !== "login") alert(err.message);
+    b.disabled = false;
+  }
+});
+
+// ------------------------------------------------------------------ 로그인
+function showLogin() {
+  stopTimer();
+  document.body.classList.add("locked");
+  $("#logout").hidden = true;
+  $("#drawer").hidden = true;
+  main.__h = null;
+  main.innerHTML = `<form class="login panel" id="loginForm">
+    <div class="logo"><img src="/sid_mark.png" alt=""><img src="/sid_wordmark_white.png" alt="SID"></div>
+    <div class="sub">RenderFarm</div>
+    <div class="field"><label for="pw">관리자 비밀번호</label><input id="pw" type="password" autocomplete="current-password" autofocus></div>
+    <div class="err" id="loginErr" role="alert"></div>
+    <button class="btn" style="width:100%;min-height:44px">로그인</button></form>`;
+  $("#synced").innerHTML = "";
+  $("#loginForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/login", { method: "POST", body: { password: $("#pw").value } });
+      document.body.classList.remove("locked");
+      built = false;
+      route();
+    } catch (err) { $("#loginErr").textContent = err.message === "login" ? "비밀번호가 맞지 않아요" : err.message; }
+  });
+}
+$("#logout").addEventListener("click", async () => { await fetch("/api/logout"); showLogin(); });
+
+// ------------------------------------------------------------------ 대시보드 뼈대 (한 번만 만든다)
+let built = false;
+function buildDashboard() {
+  built = true;
+  main.__h = null;
+  main.innerHTML = `
+    <section class="hello" id="top">
+      <div><h1 id="hTitle"></h1><p id="hSub"></p></div>
+      <div class="seg" role="tablist" aria-label="통계 기간">
+        ${Object.entries(RANGE).map(([k, v]) => `<button role="tab" data-range="${k}">${v[2]}</button>`).join("")}
+      </div>
+    </section>
+    <section class="kpis" id="kpis" aria-label="요약"></section>
+    <section class="panel g-now" id="sec-now"></section>
+    <section class="panel g-sys" id="sec-system"></section>
+    <section class="panel g-pc" id="sec-pc"></section>
+    <section class="panel g-queue" id="sec-queue"></section>
+    <section class="panel g-events" id="sec-events">
+      <div class="ph"><h2>${ic("bell")}이벤트 타임라인</h2></div><div id="evBody"></div></section>
+    <section class="panel g-history" id="sec-history">
+      <div class="ph"><h2>${ic("history")}렌더링 기록</h2>
+        <div class="sp tool">
+          <select id="fWhen" aria-label="기간"><option value="all">전체 기간</option><option value="today">오늘</option><option value="week">최근 7일</option></select>
+          <select id="fRes" aria-label="결과"><option value="">모든 결과</option><option value="ok">정상 완료</option><option value="problem">문제 있음</option><option value="active">렌더링 중</option></select>
+          <button class="btn ghost sm" id="export">${ic("download")}내보내기</button>
+        </div></div>
+      <div id="histBody"></div></section>
+    <section class="panel g-settings" id="sec-settings"></section>`;
+  $$("[data-range]").forEach((b) => b.addEventListener("click", () => { S.range = b.dataset.range; store.set("sid.range", S.range); tick(); }));
+  $("#fWhen").addEventListener("change", (e) => { S.when = e.target.value; S.pageJobs = 0; tick(); });
+  $("#fRes").addEventListener("change", (e) => { S.filter = e.target.value; S.pageJobs = 0; tick(); });
+  $("#export").addEventListener("click", exportCsv);
+  main.addEventListener("click", (e) => {
+    const p = e.target.closest("[data-page-key]");
+    if (!p || p.disabled) return;
+    S[p.dataset.pageKey] = Math.max(0, Number(p.dataset.page));
+    tick();
+  });
+}
+let searchT = null;
+$("#search").addEventListener("input", (e) => {
+  clearTimeout(searchT);
+  searchT = setTimeout(() => {
+    S.q = e.target.value.trim(); S.pageJobs = 0; tick();
+    if (S.q) $("#sec-history")?.scrollIntoView({ block: "start" });
+  }, 300);
+});
+
+// 메뉴: 같은 화면 안의 구역으로 이동 + 지금 보고 있는 구역 표시
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-sec]");
+  if (!a) return;
+  e.preventDefault();
+  if (location.hash.startsWith("#/job/")) location.hash = "#/";
+  const el = document.getElementById(a.dataset.sec);
+  if (el) el.scrollIntoView({ block: "start" });
+  if (a.dataset.sec === "top") window.scrollTo({ top: 0 });
+});
+function markNav() {
+  const ids = ["sec-settings", "sec-events", "sec-history", "sec-queue", "sec-system", "sec-now"];
+  let cur = "top";
+  for (const id of ids) { const el = document.getElementById(id); if (el && el.getBoundingClientRect().top < 140) { cur = id; break; } }
+  if (window.scrollY < 40) cur = "top";
+  $$("[data-sec]").forEach((a) => a.classList.toggle("on", a.dataset.sec === cur || (cur === "sec-pc" && a.dataset.sec === "sec-system")));
+}
+window.addEventListener("scroll", markNav, { passive: true });
+
+function pager(key, d) {
+  const pages = Math.max(1, Math.ceil((d.total || 0) / (d.per || 8)));
+  if (pages <= 1) return "";
+  const p = d.page || 0;
+  return `<div class="pager">
+    <button class="btn ghost icon sm" data-page-key="${key}" data-page="${p - 1}" ${p <= 0 ? "disabled" : ""} aria-label="이전 페이지">${ic("left")}</button>
+    <span class="num">${p + 1} / ${pages}</span>
+    <button class="btn ghost icon sm" data-page-key="${key}" data-page="${p + 1}" ${p >= pages - 1 ? "disabled" : ""} aria-label="다음 페이지">${ic("right")}</button></div>`;
+}
+
+// ------------------------------------------------------------------ 데이터 → 화면
+async function dashboard() {
+  const ov = await api("/api/overview");
+  S.pcs = ov.pcs;
+  if (!ov.pcs.length) { renderOnboard(); return; }
+  // 단일 PC 렌더팜: 고른 PC가 없으면 가장 최근에 신호가 온 PC
+  let pc = ov.pcs.find((p) => p.id === S.pcId);
+  if (!pc) { pc = [...ov.pcs].sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0))[0]; S.pcId = pc.id; store.set("sid.pc", pc.id); }
+  if (!built) buildDashboard();
+  const [r0] = RANGE[S.range] || RANGE.today;
+  const whenSince = S.when === "today" ? dayStart(0) : S.when === "week" ? dayStart(6) : 0;
+  const qs = new URLSearchParams({ page: S.pageJobs, ...(S.q ? { q: S.q } : {}), ...(S.filter ? { filter: S.filter } : {}), ...(whenSince ? { since: whenSince } : {}) });
+  const [d, jobs, ev] = await Promise.all([
+    api(`/api/pcs/${pc.id}?since=${dayStart(r0)}&days=${RANGE[S.range][1]}`),
+    api(`/api/pcs/${pc.id}/jobs?${qs}`),
+    api(`/api/events?pc=${pc.id}&page=${S.pageEv}`),
+  ]);
+  const active = d.jobs.find((j) => j.status === "active");
+  const job = active ? await api(`/api/jobs/${encodeURIComponent(active.id)}`) : null;
+  Object.assign(S, { pc: d.pc, d, jobs, events: ev, job });
+  sample(d.pc.info || {});
+  renderAll();
+}
+
+function sample(info) {
+  const g = (info.gpus || [])[0];
+  const v = g ? g.util : info.cpu;
+  if (v == null) return;
+  const last = S.samples[S.samples.length - 1];
+  if (last && now() - last[0] < 25) return;  // PC는 30초마다 보냄
+  S.samples = [...S.samples.filter((s) => now() - s[0] < 3 * 3600), [now(), v]].slice(-120);
+  store.set("sid.samples", S.samples);
+}
+
+function renderAll() {
+  const { pc, d } = S;
+  const info = pc.info || {};
+  const active = d.jobs.find((j) => j.status === "active");
+  $("#topTitle").textContent = pc.name;
+  $("#hTitle").textContent = `${pc.name} 렌더팜`;
+  $("#hSub").textContent = pc.online
+    ? (active ? `${APP[active.app] || ""}에서 렌더링하고 있어요.` : "대기 중이에요. 대기열이나 Max에서 렌더링을 시작하면 여기에 바로 나와요.")
+    : `PC 신호가 ${ago(pc.last_seen)}에 끊겼어요. PC가 켜져 있고 SID 렌더 모니터가 실행 중인지 확인해 주세요.`;
+  $$("[data-range]").forEach((b) => b.classList.toggle("on", b.dataset.range === S.range));
+  const status = !pc.online ? `<i class="dot err"></i>오프라인` : active ? `<i class="dot run"></i>렌더링 중` : `<i class="dot on"></i>온라인`;
+  $("#synced").innerHTML = `${status}<span class="num faint">${clock(now())}</span>`;
+  put($("#sidePc"), `<div class="pcbox"><b><i class="dot ${pc.online ? (active ? "run" : "on") : "err"}"></i>${esc(pc.name)}</b>
+    <span class="dim" style="font-size:12px">${esc(info.hostname || "")}${info.agent ? ` · v${esc(info.agent)}` : ""}</span>
+    ${S.pcs.length > 1 ? `<select id="pcPick" aria-label="PC 바꾸기">${S.pcs.map((p) => `<option value="${esc(p.id)}" ${p.id === pc.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>` : ""}</div>`);
+  const pick = $("#pcPick");
+  if (pick && !pick.__b) { pick.__b = 1; pick.addEventListener("change", (e) => { S.pcId = e.target.value; store.set("sid.pc", S.pcId); S.pageJobs = S.pageEv = 0; tick(); }); }
+  put($("#kpis"), kpis(active));
+  put($("#sec-now"), nowPanel(active));
+  put($("#sec-system"), sysPanel(info));
+  put($("#sec-pc"), pcPanel(pc, info));
+  put($("#sec-queue"), queuePanel(pc));
+  put($("#evBody"), timeline(S.events.events) + pager("pageEv", S.events));
+  put($("#histBody"), jobsTable(S.jobs.jobs) + pager("pageJobs", S.jobs));
+  if (!$("#setForm")) renderSettings();
+  markNav();
+}
+
+// ---- 지표 띠
+function delta(a, b, fmt) {
+  if (!b) return a ? `<span class="up">새로</span>` : "";
+  const p = Math.round((a - b) * 100 / b);
+  if (!p) return "어제와 같음";
+  return `<span class="${p > 0 ? "up" : "down"}">${p > 0 ? "▲" : "▼"} ${Math.abs(p)}%</span>`;
+}
+function spark() {
+  const pts = S.samples.slice(-40);
+  if (pts.length < 3) return "";
+  const W = 84, H = 28, n = pts.length;
+  const path = pts.map((p, i) => `${i ? "L" : "M"}${(i * W / (n - 1)).toFixed(1)} ${(H - 2 - p[1] / 100 * (H - 4)).toFixed(1)}`).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" aria-hidden="true"><path d="${path}"/></svg>`;
+}
+function kpis(active) {
+  const st = S.d.stats || { done: 0, secs: 0, problems: 0, yday: {} };
+  const label = RANGE[S.range][2];
+  const prev = S.range === "today" ? "어제" : `이전 ${label}`;
+  const q = queueState(S.pc.queue);
+  const info = S.pc.info || {};
+  const g = (info.gpus || [])[0];
+  const live = active ? `<div class="kpi live"><span class="k">${ic("render")}현재 렌더링</span>
+      <span class="v">${pct(active) ?? "—"}<small>%</small></span>
+      <span class="d">${esc(sceneName(active))}</span></div>`
+    : `<div class="kpi"><span class="k">${ic("render")}현재 렌더링</span><span class="v">0<small>작업</small></span>
+      <span class="d">${S.pc.online ? "대기 중" : "PC 오프라인"}</span></div>`;
+  return live
+    + `<div class="kpi"><span class="k">${ic("queue")}대기열</span><span class="v">${q.left}<small>작업</small></span><span class="d">${esc(q.text || "등록된 작업 없음")}</span></div>`
+    + `<div class="kpi"><span class="k">${ic("check")}완료 (${label})</span><span class="v">${st.done}<small>작업</small></span><span class="d">${prev} 대비 ${delta(st.done, (st.yday || {}).done)}${st.problems ? ` · <span class="down">문제 ${st.problems}</span>` : ""}</span></div>`
+    + `<div class="kpi"><span class="k">${ic("clock")}렌더링 시간 (${label})</span><span class="v">${durBig(st.secs)}</span><span class="d">${prev} 대비 ${delta(st.secs, (st.yday || {}).secs)}</span></div>`
+    + `<div class="kpi"><span class="k">${ic("cpu")}${g ? "GPU 사용률" : "CPU 사용률"}</span><span class="v">${g ? g.util : info.cpu != null ? Math.round(info.cpu) : "—"}<small>%</small></span>
+      <span class="d">${g ? `${g.temp}°C · 지금` : "지금"}</span>${spark()}</div>`;
+}
+
+// ---- 현재 렌더링
+function nowPanel(active) {
+  const pc = S.pc;
+  const head = (right = "") => `<div class="ph"><h2><i class="dot ${active ? (active.paused || active.warned ? "warn" : "run") : pc.online ? "on" : "err"}"></i>현재 렌더링</h2><div class="sp">${right}</div></div>`;
+  const cmds = cmdStatus(S.d.commands);
+  if (!active) {
+    const last = S.d.jobs.find((j) => j.status !== "active");
+    const info = pc.info || {};
+    const canStart = pc.online && (info.apps || {}).max;
+    return head(canStart ? cmdBtn("start", "열린 씬 렌더링 시작", "", "sm play", "play") : "")
+      + `<div class="now-media"><div class="idle"><img src="/sid_mark.png" alt="">
+          <b style="color:var(--text)">${pc.online ? "렌더링 대기 중" : "PC가 오프라인이에요"}</b>
+          <span style="font-size:13px">${pc.online ? (canStart ? "3ds Max에 열린 씬을 바로 렌더링하거나, PC의 렌더링 대기열을 시작하세요." : "3ds Max나 After Effects에서 렌더링을 시작하면 렌더링 창과 진행 상황이 여기에 나와요.") : "PC가 다시 연결되면 자동으로 이어서 보여줘요."}</span></div></div>`
+      + (last ? `<div class="lastjob" data-job-open="${esc(last.id)}">${statusChip(last)}<span class="nm">${esc(sceneName(last))}</span><span class="dim num" style="font-size:12px">${ago(last.ended)}</span>${jobControls(last, pc)}</div>` : "")
+      + cmds;
+  }
+  const j = active, d = S.job;
+  const shot = liveShot(pc, j);
+  const lastSrc = d && d.last_ts ? `/img/last:${j.id}?t=${d.last_ts}` : null;
+  const media = shot
+    ? `<img src="/img/shot:${pc.id}?t=${pc.shot_ts}" alt="렌더링 창" data-zoom="/img/shot:${pc.id}?t=${pc.shot_ts}" data-cap="렌더링 창 ${stamp(pc.shot_ts)}"><span class="tag r">렌더링 창 ${ago(pc.shot_ts)}</span>`
+    : lastSrc ? `<img src="${lastSrc}" alt="최근 완료 프레임" data-zoom="${lastSrc}" data-cap="최근 완료 프레임"><span class="tag r">최근 완료 프레임</span>`
+      : `<div class="idle"><span>${j.camera || j.app === "max" && !shot ? "렌더링 창이 보이지 않아요. 창이 가려졌거나 백그라운드(대기열) 렌더링이에요." : "첫 프레임을 기다리는 중이에요."}</span></div>`;
+  const p = pct(j), rem = jobRemaining(j);
+  const nums = d ? frameNumbers(d.job) : [];
+  const states = d ? frameStates(d.job, nums.length) : "";
+  const cur = states.indexOf("R");
+  const ribbon = nums.length > 1 ? (() => {
+    const max = innerWidth < 720 ? 60 : 120, step = Math.ceil(nums.length / max);  // 한 칸 = 프레임 묶음
+    let cells = "";
+    for (let i = 0; i < nums.length; i += step) {
+      const seg = states.slice(i, i + step);
+      const s = seg.includes("R") ? "R" : seg.includes("X") ? "X" : /^D+$/.test(seg) ? "D" : seg.includes("Q") ? "Q" : seg.includes("D") ? "D" : seg[0];
+      cells += `<i class="${s}"></i>`;
+    }
+    return `<div class="ribbon" data-job-open="${esc(j.id)}" title="프레임 지도 · 눌러서 자세히">${cells}</div>
+      <div class="ribbon-cap"><span>${nums[0]}</span><span>${cur >= 0 ? `프레임 ${nums[cur]} 렌더링 중` : ""}</span><span>${nums[nums.length - 1]}</span></div>`;
+  })() : "";
+  const stg = j.stage && j.stage.ts && now() - j.stage.ts < 600 ? j.stage : null;
+  return head(`<span class="chip">${APP[j.app] || esc(j.app)}</span><button class="btn ghost icon sm" data-job-open="${esc(j.id)}" aria-label="렌더링 상세 보기" title="렌더링 상세">${ic("expand")}</button>`)
+    + `<div class="now-media"><span class="tag">${esc(sceneName(j))}${j.camera ? ` · ${esc(j.camera)}` : ""}</span>${media}</div>
+    <div class="now-row"><div class="bar ${barClass(j)}"><i style="width:${p ?? 0}%"></i></div>
+      <span class="pct">${j.expected ? `${j.done || 0} / ${j.expected} (${p}%)` : `${j.done || 0}프레임`}</span>
+      <span class="ctl">${jobControls(j, pc, true)}</span></div>
+    <div class="meta">
+      <span>${ic("frames")}프레임 <b>${cur >= 0 && j.expected > 1 ? nums[cur] : j.expected === 1 ? "단일" : (j.done || 0)}</b></span>
+      <span>${ic("clock")}경과 <b>${fmtDur(now() - j.started)}</b></span>
+      ${rem != null && j.expected > 1 && !j.warned ? `<span>${ic("history")}남은 약 <b>${fmtDur(rem)}</b></span><span>${ic("flag")}예상 완료 <b>${clock(now() + rem)}</b></span>` : ""}
+    </div>
+    ${stg ? `<div class="stage"><span>${esc(stg.text || "")}</span><span class="num">${stg.pct != null ? Math.round(stg.pct) + "%" : ""}</span><div class="bar"><i style="width:${stg.pct || 0}%"></i></div></div>` : ""}
+    ${ribbon}
+    ${!pc.online ? `<div class="alert error" style="margin-top:12px">${ic("alert")}<span>렌더링 중에 PC 신호가 끊겼어요 (${ago(pc.last_seen)}). PC가 꺼졌거나 멈췄을 수 있어요.</span></div>`
+      : j.paused ? `<div class="alert" style="margin-top:12px">${ic("pause")}<span>원격으로 일시정지된 상태예요. 재개를 누르면 이어서 렌더링해요.</span></div>`
+      : j.warned ? `<div class="alert" style="margin-top:12px">${ic("alert")}<span>${warnText(j.warned)}</span></div>` : ""}
+    ${cmds}`;
+}
+
+// ---- 시스템 리소스
+function gauge(label, v, sub) {
+  const r = 40, c = 2 * Math.PI * r, arc = c * 0.75, val = Math.max(0, Math.min(100, v || 0));
+  return `<div class="gauge"><svg viewBox="0 0 100 100" role="img" aria-label="${label} ${Math.round(val)}%">
+      <circle class="tr" cx="50" cy="50" r="${r}" stroke-dasharray="${arc} ${c}" transform="rotate(135 50 50)"/>
+      <circle class="val ${val > 90 ? "hot" : ""}" cx="50" cy="50" r="${r}" stroke-dasharray="${arc * val / 100} ${c}" transform="rotate(135 50 50)"/></svg>
+    <div class="lbl"><b>${v == null ? "—" : Math.round(val)}<small style="font-size:12px">%</small></b><span>${label}</span></div>
+    <div class="sub">${sub || "&nbsp;"}</div></div>`;
+}
+function sysPanel(info) {
+  const g = (info.gpus || [])[0];
+  const ram = info.ram;
+  const disks = (info.disks || []).map((dk) => {
+    const used = dk.total ? 100 - dk.free * 100 / dk.total : 0;
+    return `<div class="disk"><span class="num">${esc(dk.drive.replace(":", ""))}</span><div class="bar ${used > 90 ? "warn" : ""}"><i style="width:${used}%"></i></div>
+      <span class="n">${Math.round(dk.free)}GB 남음</span></div>`;
+  }).join("");
+  const apps = info.apps || {};
+  const app = (key, label, code) => `<div class="app-pill ${apps[key] ? "on" : ""}"><span class="ico ${key}">${code}</span><span>${label}<small>${apps[key] ? "실행 중" : "꺼짐"}</small></span></div>`;
+  return `<div class="ph"><h2>${ic("cpu")}시스템 리소스</h2><div class="sp"><span class="chip ${S.pc.online ? "ok" : ""}">${S.pc.online ? "30초마다" : "오프라인"}</span></div></div>
+    <div class="gauges">${gauge("CPU", info.cpu)}${gauge("GPU", g ? g.util : null, g ? `${g.temp}°C` : "")}${gauge("RAM", ram ? ram.used * 100 / ram.total : null, ram ? `${ram.used}/${ram.total}GB` : "")}</div>
+    ${disks ? `<div class="disks">${disks}</div>` : ""}
+    <div class="apps">${app("max", "3ds Max", "3")}${app("ae", "After Effects", "Ae")}</div>`;
+}
+
+// ---- PC 상태
+function pcPanel(pc, info) {
+  const g = (info.gpus || [])[0];
+  const ver = info.agent ? (LATEST && isNewer(LATEST.v, info.agent)
+    ? `<a class="chip warn" href="${esc(LATEST.url)}" target="_blank" rel="noopener">v${esc(info.agent)} → v${esc(LATEST.v)}</a>` : `<span class="num">v${esc(info.agent)}</span>`) : "—";
+  return `<div class="ph"><h2>${ic("remote")}PC 상태</h2><div class="sp"><span class="chip ${pc.online ? "ok" : "error"}"><i class="dot ${pc.online ? "on" : "err"}"></i>${pc.online ? "온라인" : "오프라인"}</span></div></div>
+    <div class="pcwrap"><dl class="kv">
+      <dt>${ic("remote")}컴퓨터</dt><dd>${esc(info.hostname || pc.name)}</dd>
+      ${info.os ? `<dt>${ic("info")}운영체제</dt><dd>${esc(info.os)}</dd>` : ""}
+      ${g ? `<dt>${ic("cpu")}GPU</dt><dd>${esc(g.name.replace(/^NVIDIA (GeForce )?/, ""))}${g.mem_total ? ` · ${g.mem}/${g.mem_total}GB` : ""}</dd>` : ""}
+      ${info.ram ? `<dt>${ic("frames")}메모리</dt><dd class="num">${info.ram.total}GB</dd>` : ""}
+      <dt>${ic("clock")}마지막 신호</dt><dd>${ago(pc.last_seen)}</dd>
+      <dt>${ic("download")}PC 앱</dt><dd>${ver}</dd>
+    </dl>
+    <div>${pc.remote_url ? `<a class="btn ghost remote" href="${esc(pc.remote_url)}" target="_blank" rel="noopener">${ic("remote")}원격 제어 (SID Remote)${ic("external")}</a>`
+      : `<a class="btn ghost remote" href="#/" data-sec="sec-settings">${ic("link")}SID Remote 주소 연결하기</a><div class="remote-hint">주소를 넣으면 여기서 바로 원격 제어 화면을 열 수 있어요.</div>`}</div></div>`;
+}
+
+// ---- 렌더링 대기열
+const Q_STATUS = { waiting: ["대기", ""], rendering: ["렌더링 중", "run"], done: ["완료", "ok"], failed: ["실패", "error"], skipped: ["건너뜀", "warn"], stopped: ["중지됨", ""] };
+function queueTasks(q) { return (q && q.files || []).flatMap((f) => f.tasks.filter((t) => t.enabled).map((t) => ({ f, t }))); }
+function queueState(q) {
+  const tasks = queueTasks(q);
+  const left = tasks.filter((x) => x.t.status === "waiting" || x.t.status === "rendering").length;
+  const done = tasks.filter((x) => x.t.status === "done").length;
+  if (!q || !q.running) return { text: tasks.length ? `${tasks.length}건 · 시작 전` : "", cls: "", left, done, total: tasks.length };
+  if (q.paused) return { text: `일시정지 · 남은 ${left}건`, cls: "warn", left, done, total: tasks.length };
+  if (!q.in_window) return { text: `예약 대기 · ${(q.schedule || {}).start || ""} 시작`, cls: "", left, done, total: tasks.length };
+  return { text: `진행 중 · ${done}/${tasks.length}건 완료`, cls: "run", left, done, total: tasks.length };
+}
+function queuePanel(pc) {
+  const q = pc.queue;
+  const files = (q && q.files) || [];
+  const st = queueState(q);
+  const ctl = !pc.online || !files.length ? "" : q.running && !q.paused
+    ? `<button class="btn ghost sm" data-cmd="queue_pause">${ic("pause")}대기열 일시정지</button>`
+    : st.left ? `<button class="btn sm play" data-cmd="queue_resume">${ic("play")}${q.paused ? "대기열 다시 시작" : "대기열 시작"}</button>` : "";
+  const head = `<div class="ph"><h2>${ic("queue")}렌더링 대기열 <span class="dim num">${st.left || ""}</span></h2>
+    <div class="sp">${st.text ? `<span class="chip ${st.cls}">${esc(st.text)}</span>` : ""}${ctl}</div></div>`;
+  if (!files.length) return head + `<div class="empty-note">대기열이 비어 있어요. PC의 트레이 아이콘을 오른쪽 클릭하고 '렌더링 대기열'에서 .max 파일을 추가하면 순서대로 백그라운드 렌더링해요.</div>`;
+  const mv = (f, dd, name) => pc.online ? `<button class="btn ghost icon sm" aria-label="${dd < 0 ? "위로" : "아래로"}" data-cmd="queue_move" data-args='${JSON.stringify({ file: f.id, dir: dd })}'>${ic(name)}</button>` : "";
+  return head + `<div class="qlist">${files.map((f, i) => {
+    const tasks = f.tasks.filter((t) => t.enabled);
+    const bad = f.scan === "failed" ? "error" : f.warnings && f.warnings.length ? "warn" : "";
+    return `<div class="qfile"><span class="qnum">${i + 1}</span>
+      <div class="qname"><b>${esc(f.name)}</b><div class="qpath">${esc(f.path)}</div>
+        ${f.check ? `<div class="qcheck ${bad || (f.scan === "done" ? "ok-t" : "")}">${esc(f.check.replace(/^[^\p{L}\p{N}]+/u, ""))}${f.warnings && f.warnings.length > 1 ? ` 외 ${f.warnings.length - 1}건` : ""}</div>` : ""}
+        ${tasks.length ? `<div class="qtasks">${tasks.map((t) => {
+          const [lbl, cls] = Q_STATUS[t.status] || [t.status, ""];
+          const open = t.job && t.status !== "waiting" ? `data-job-open="${esc(pc.id)}.${esc(t.job)}" style="cursor:pointer"` : "";
+          return `<div class="qtask" ${open}><span class="chip ${cls}">${lbl}</span><span class="cam">${ic("camera")}${esc(t.camera || "현재 뷰")}</span>
+            <span class="dim num">${esc(t.frames)}</span>${t.eta ? `<span class="dim">약 ${fmtDur(t.eta)}</span>` : ""}
+            ${t.message ? `<span class="msg">${esc(t.message)}</span>` : ""}</div>`;
+        }).join("")}</div>` : `<div class="qcheck">렌더링할 카메라가 체크되지 않았어요</div>`}</div>
+      <span class="qmove">${i > 0 ? mv(f, -1, "up") : ""}${i < files.length - 1 ? mv(f, 1, "down") : ""}</span></div>`;
+  }).join("")}</div><div class="qnote">파일 추가, 카메라·프레임·저장경로 편집은 PC의 '렌더링 대기열' 창에서 해요.</div>`;
+}
+
+// ---- 렌더링 기록
+function jobsTable(jobs) {
+  if (!jobs.length) return `<div class="empty-note">${S.q || S.filter || S.when !== "all" ? "조건에 맞는 렌더링 기록이 없어요." : "아직 렌더링 기록이 없어요."}</div>`;
+  return `<table class="list"><thead><tr><th>시작</th><th>프로그램</th><th>파일</th><th>프레임</th><th>소요 시간</th><th>결과</th></tr></thead><tbody>
+    ${jobs.map((j) => `<tr data-job-open="${esc(j.id)}" tabindex="0">
+      <td class="when num">${stamp(j.started)}</td><td class="prog">${APP[j.app] || esc(j.app)}</td>
+      <td class="fn" title="${esc(j.scene || "")}">${esc(sceneName(j))}${j.camera ? `<small>${esc(j.camera)}</small>` : ""}</td>
+      <td class="fr num">${j.expected === 1 ? "1장" : `${j.done || 0} / ${j.expected ?? "?"}`}</td>
+      <td class="du">${fmtDur((j.ended || now()) - j.started)}</td><td class="res">${statusChip(j)}</td></tr>`).join("")}</tbody></table>`;
+}
+document.addEventListener("keydown", (e) => {
+  const tr = e.target.closest && e.target.closest("tr[data-job-open]");
+  if (tr && e.key === "Enter") location.hash = `#/job/${tr.dataset.jobOpen}`;
+});
+async function exportCsv() {
+  const b = $("#export");
+  b.disabled = true;
+  try {
+    const rows = [["시작", "종료", "프로그램", "파일", "카메라", "완료 프레임", "전체 프레임", "소요(초)", "결과"]];
+    const whenSince = S.when === "today" ? dayStart(0) : S.when === "week" ? dayStart(6) : 0;
+    for (let page = 0; page < 50; page++) {
+      const qs = new URLSearchParams({ page, per: 200, ...(S.q ? { q: S.q } : {}), ...(S.filter ? { filter: S.filter } : {}), ...(whenSince ? { since: whenSince } : {}) });
+      const r = await api(`/api/pcs/${S.pc.id}/jobs?${qs}`);
+      for (const j of r.jobs) {
+        rows.push([new Date(j.started * 1000).toLocaleString("ko-KR"), j.ended ? new Date(j.ended * 1000).toLocaleString("ko-KR") : "",
+          APP[j.app] || j.app, j.scene || "", j.camera || "", j.done || 0, j.expected ?? "", Math.round((j.ended || now()) - j.started),
+          j.status === "active" ? "렌더링 중" : (RESULT[j.result] || ["종료"])[0]]);
+      }
+      if ((page + 1) * 200 >= r.total) break;
+    }
+    const csv = "﻿" + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    const t = new Date();
+    a.download = `렌더링기록_${S.pc.name}_${t.getFullYear()}${pad(t.getMonth() + 1)}${pad(t.getDate())}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  } catch (err) { if (err.message !== "login") alert(err.message); }
+  b.disabled = false;
+}
+
+// ---- 이벤트 타임라인
+function evIcon(e) {
+  if (e.level === "error") return ["error", "alert"];
+  if (e.level === "warn") return ["warn", "alert"];
+  if (e.kind === "start") return ["run", "play"];
+  if (e.level === "ok" || e.kind === "ok") return ["ok", "check"];
+  if (e.kind === "command") return ["", "remote"];
+  return ["", "info"];
+}
+function timeline(events) {
+  if (!events.length) return `<div class="empty-note">아직 이벤트가 없어요.</div>`;
+  let lastDay = "";
+  return `<ul class="tl">${events.map((e) => {
+    const lines = String(e.body || "").split("\n").filter(Boolean);
+    const title = esc(String(e.title || "").replace(/^[^\p{L}\p{N}]+/u, "").replace(/ · [^·]*$/, ""));
+    const [cls, icon] = evIcon(e);
+    const d = new Date(e.ts * 1000), day = `${d.getMonth() + 1}월 ${d.getDate()}일`;
+    const dayRow = day !== lastDay && (lastDay || d.toDateString() !== new Date().toDateString()) ? `<li><span class="day">${day}</span></li>` : "";
+    lastDay = day;
+    return `${dayRow}<li><span class="t">${clock(e.ts)}</span><span class="ic ${cls}">${ic(icon)}</span>
+      <div class="c">${e.job_id ? `<a href="#/job/${esc(e.job_id)}"><b>${title}</b></a>` : `<b>${title}</b>`}
+      ${lines.length ? `<div class="bd">${esc(lines.slice(0, 3).join("\n"))}</div>` : ""}</div></li>`;
+  }).join("")}</ul>`;
+}
+
+// ---- 설정
+function renderSettings() {
+  const pc = S.pc;
+  $("#sec-settings").innerHTML = `<div class="ph"><h2>${ic("settings")}설정</h2></div>
+    <form id="setForm" class="set-grid">
+      <div class="field"><label for="sName">PC 이름</label><input id="sName" name="name" value="${esc(pc.name)}"></div>
+      <div class="field"><label for="sRemote">SID Remote 접속 주소</label><input id="sRemote" name="remote_url" placeholder="https://" value="${esc(pc.remote_url || "")}"></div>
+      <div class="set-actions"><button type="button" class="btn danger" id="pcDel">${ic("trash")}PC 연결 끊기</button><button class="btn">${ic("check")}저장</button></div>
+    </form>
+    <div class="err" id="setMsg" style="color:var(--dim);margin-top:6px"></div>
+    <div class="pair" id="pairBox"><span>PC를 바꾸거나 다시 연결해야 하면 연결 코드를 만들어 PC 앱 설정 창에 입력하세요.</span>
+      <button class="btn ghost sm" id="mkCode">${ic("link")}연결 코드 만들기</button></div>`;
+  $("#setForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    await api(`/api/pcs/${pc.id}`, { method: "PATCH", body: { name: f.get("name"), remote_url: f.get("remote_url") } });
+    $("#setMsg").textContent = "저장했어요.";
+    setTimeout(() => { const m = $("#setMsg"); if (m) m.textContent = ""; }, 3000);
+    tick();
+  });
+  $("#pcDel").addEventListener("click", async () => {
+    if (!confirm(`'${pc.name}' PC 연결을 끊고 모든 렌더링 기록을 삭제할까요? 되돌릴 수 없어요.`)) return;
+    await api(`/api/pcs/${pc.id}`, { method: "DELETE" });
+    S.pcId = null; store.set("sid.pc", null); built = false; tick();
+  });
+  $("#mkCode").addEventListener("click", () => pairCode($("#pairBox"), pc.name));
+}
+async function pairCode(box, name) {
+  const r = await api("/api/pcs/pair", { method: "POST", body: { name } });
+  box.innerHTML = `<span class="code">${r.code}</span>
+    <span>PC 앱 트레이 메뉴 → 설정에서 대시보드 주소 <b class="num" style="color:var(--text)">${esc(location.origin)}</b>와 이 코드를 넣으세요. <span id="cd" class="num"></span> 동안 쓸 수 있어요.</span>`;
+  const cd = () => { const s = Math.max(0, r.expires - now()); const el = $("#cd", box); if (el) { el.textContent = `${Math.floor(s / 60)}:${pad(Math.floor(s % 60))}`; if (s > 0) setTimeout(cd, 1000); } };
+  cd();
+}
+
+// ---- 첫 연결
+function renderOnboard() {
+  built = false;
+  S.pc = null;
+  $("#topTitle").textContent = "PC 연결";
+  $("#synced").innerHTML = `<i class="dot"></i>연결된 PC 없음`;
+  put($("#sidePc"), "");
+  if ($("#onboard")) return;
+  main.__h = null;
+  main.innerHTML = `<section class="panel onboard" id="onboard">
+    <img src="/sid_mark.png" alt="">
+    <h1>렌더링 PC를 연결하세요</h1>
+    <p class="dim">이 대시보드는 PC 한 대를 위한 온라인 렌더팜이에요. 연결하면 렌더링 진행, 대기열, 알림을 어디서든 볼 수 있어요.</p>
+    <ol><li>렌더링 PC에 SID 렌더 모니터(SIDRenderMonitor-Setup.exe)를 설치해요.</li>
+      <li>아래에서 연결 코드를 만들어요.</li>
+      <li>PC 트레이 아이콘 → 설정에 대시보드 주소와 연결 코드를 넣어요.</li></ol>
+    <form id="obForm"><input class="field" id="obName" placeholder="PC 이름 (예: 렌더링 PC)" aria-label="PC 이름" style="height:44px;background:var(--raised);border:1px solid var(--line-2);border-radius:10px;padding:0 12px">
+      <button class="btn" style="min-height:44px">연결 코드 만들기</button></form>
+    <div class="pair" id="obCode" style="justify-content:center;border:0"></div></section>`;
+  $("#obForm").addEventListener("submit", (e) => { e.preventDefault(); pairCode($("#obCode"), $("#obName").value); });
+}
+
+// ------------------------------------------------------------------ 렌더링 상세 (오른쪽 패널)
+let drawerId = null;
+async function drawer(id) {
   const d = await api(`/api/jobs/${encodeURIComponent(id)}`);
   const j = d.job, pc = d.pc || {};
   const nums = frameNumbers(j);
-  let states = (j.states || "").padEnd(nums.length, j.status === "active" ? "Q" : "N").slice(0, nums.length);
-  if (j.status !== "active") states = states.replace(/[QR]/g, "N");
-  const thumbTs = new Map(d.thumbs);  // 프레임 → 이미지 갱신 시각 (캐시 무효화용)
-  const thumbs = { has: (n) => thumbTs.has(n) };
+  const states = frameStates(j, nums.length);
+  const thumbTs = new Map(d.thumbs);
+  const timg = (n) => `/img/thumb:${j.id}:${n}?t=${thumbTs.get(n) || 0}`;
   const doneIdx = [...states].map((s, i) => (s === "D" ? i : -1)).filter((i) => i >= 0);
   const curIdx = states.indexOf("R");
   const p = pct(j), rem = jobRemaining(j);
   const secs = j.frame_secs || [];
-  const timg = (n) => `/img/thumb:${j.id}:${n}?t=${thumbTs.get(n) || 0}`;
   const lastSrc = d.last_ts ? `/img/last:${j.id}?t=${d.last_ts}` : null;
   const lastDone = thumbTs.size ? Math.max(...thumbTs.keys()) : (doneIdx.length ? nums[doneIdx[doneIdx.length - 1]] : null);
   const active = j.status === "active";
   const [rt, rc] = RESULT[j.result] || ["종료", ""];
-
-  // 지금 / 결과 패널
-  let nowPanel;
-  const lost = active && pc.online === false;
-  if (lost) {
-    nowPanel = `<div class="label">상태</div><div class="big bad">연결 끊김</div>
-      <div class="dim" style="font-size:13px">PC 마지막 신호 ${ago(pc.last_seen)}</div>
-      <div class="alert error cut" style="margin-top:14px">PC가 꺼졌거나 먹통일 수 있어요. 프레임 ${curIdx >= 0 ? nums[curIdx] : ""} 렌더링 중에 신호가 끊겼어요.</div>`;
+  let nowP;
+  if (active && pc.online === false) {
+    nowP = `<div class="label">상태</div><div class="big bad">연결 끊김</div><div class="dim" style="font-size:13px">PC 마지막 신호 ${ago(pc.last_seen)}</div>`;
   } else if (active) {
-    const st = j.stage && j.stage.ts && now() - j.stage.ts < 600 ? j.stage : null;
-    nowPanel = `<div class="label">지금 렌더링 중인 프레임</div>
-      <div class="big">${j.expected === 1 ? "STILL" : curIdx >= 0 ? nums[curIdx] : "—"}</div>
+    nowP = `<div class="label">지금 렌더링 중인 프레임</div><div class="big">${j.expected === 1 ? "STILL" : curIdx >= 0 ? nums[curIdx] : "—"}</div>
       <div class="dim" style="font-size:13px">${j.expected > 1 ? `${(j.done || 0) + 1}번째 / 총 ${j.expected}장` : "단일 이미지 렌더링"}</div>
-      ${st ? `<div class="stage"><div style="display:flex;justify-content:space-between"><span>${esc(st.text || "")}</span><span class="num">${st.pct != null ? Math.round(st.pct) + "%" : ""}</span></div>
-        <div class="bar"><i style="width:${st.pct || 0}%"></i></div></div>` : ""}
-      ${j.paused ? `<div class="alert cut" style="margin-top:14px">⏸ 원격으로 일시정지된 상태예요. [재개]를 누르면 이어서 렌더링해요.</div>`
-        : j.warned ? `<div class="alert cut" style="margin-top:14px">⚠️ ${warnText(j.warned)}</div>` : ""}`;
+      ${j.paused ? `<div class="alert" style="margin-top:12px">${ic("pause")}<span>원격으로 일시정지됨</span></div>` : j.warned ? `<div class="alert" style="margin-top:12px">${ic("alert")}<span>${warnText(j.warned)}</span></div>` : ""}`;
   } else {
-    nowPanel = `<div class="label">렌더링 결과</div>
-      <div class="big ${j.result === "ok" ? "done" : "bad"}">${rt}</div>
+    nowP = `<div class="label">렌더링 결과</div><div class="big ${j.result === "ok" ? "done" : "bad"}" style="${j.result === "ok" ? "font-family:var(--ko);font-size:26px" : ""}">${rt}</div>
       <div class="dim" style="font-size:13px">${j.ended ? `${stamp(j.ended)} 종료` : ""}</div>
-      ${j.result !== "ok" ? `<div class="alert ${rc === "error" ? "error" : ""} cut" style="margin-top:14px">${esc(problemReason(d.events) || "자세한 내용은 아래 타임라인을 확인하세요.")}</div>` : ""}`;
+      ${j.result !== "ok" ? `<div class="alert ${rc === "error" ? "error" : ""}" style="margin-top:12px">${ic("alert")}<span>${esc(problemReason(d.events) || "아래 타임라인에서 자세한 내용을 확인하세요.")}</span></div>` : ""}`;
   }
-
-  const lastPanel = lastSrc
-    ? `<div class="last-img cut" data-zoom="${lastSrc}" data-cap="최근 완료 프레임 ${lastDone ?? ""}"><img src="${lastSrc}" alt=""><span class="cap">최근 완료 ${lastDone != null && j.expected > 1 ? `· 프레임 <span class="num">${lastDone}</span>` : ""}</span></div>`
-    : `<div class="last-img cut"><div class="shot"><div class="empty">완료된 프레임 이미지가 아직 없어요</div></div></div>`;
-
   const avg = j.avg || (secs.length ? secs.reduce((a, b) => a + b, 0) / secs.length : 0);
-  const stats = `<div class="bigpct">${p ?? "—"}<span class="dim" style="font-size:20px">%</span></div>
+  const stats = `<div class="label">진행률</div><div class="bigpct">${p ?? "—"}<span class="dim" style="font-size:18px">%</span></div>
     <dl class="kv" style="margin-top:14px">
       <dt>완료</dt><dd class="num">${j.done || 0} / ${j.expected ?? "?"}</dd>
       <dt>${active ? "경과" : "소요"}</dt><dd>${fmtDur((j.ended || now()) - j.started)}</dd>
-      ${active && rem != null && j.expected > 1 && !j.warned ? `<dt>남은 시간</dt><dd>약 ${fmtDur(rem)}</dd><dt>완료 예정</dt><dd class="num">${clock(now() + rem)}</dd>` : ""}
+      ${active && rem != null && j.expected > 1 && !j.warned ? `<dt>남은 시간</dt><dd>약 ${fmtDur(rem)}</dd><dt>예상 완료</dt><dd class="num">${clock(now() + rem)}</dd>` : ""}
       ${avg ? `<dt>프레임당 평균</dt><dd>${fmtDur(avg)}</dd>` : ""}
-      <dt>시작</dt><dd class="num">${stamp(j.started)}</dd>
-    </dl>`;
-
-  const recent = doneIdx.slice(-12).reverse().filter((i) => thumbs.has(nums[i]));
-  const strip = recent.length ? `<div class="section-title"><h2>최근 완료 프레임</h2></div>
-    <div class="strip">${recent.map((i) => `<figure data-zoom="${timg(nums[i])}" data-cap="프레임 ${nums[i]}"><img src="${timg(nums[i])}" alt="" loading="lazy"><figcaption>${nums[i]}</figcaption></figure>`).join("")}</div>` : "";
-
+      <dt>시작</dt><dd class="num">${stamp(j.started)}</dd></dl>`;
+  const recent = doneIdx.slice(-12).reverse().filter((i) => thumbTs.has(nums[i]));
   const many = nums.length > 400;
   const cells = nums.map((n, i) => {
     const s = states[i];
-    const zoom = (s === "D" || s === "X") && thumbs.has(n) ? ` data-zoom="${timg(n)}" data-cap="프레임 ${n}"` : "";
-    const sec = secs[i] ? ` · ${fmtDur(secs[i])}` : "";
-    return `<div class="f ${s}" title="프레임 ${n} · ${STATE_NAME[s] || ""}${sec}"${zoom}>${many ? "" : n}</div>`;
+    const zoom = (s === "D" || s === "X") && thumbTs.has(n) ? ` data-zoom="${timg(n)}" data-cap="프레임 ${n}"` : "";
+    return `<div class="f ${s}" title="프레임 ${n} ${STATE_NAME[s] || ""}${secs[i] ? `, ${fmtDur(secs[i])}` : ""}"${zoom}>${many ? "" : n}</div>`;
   }).join("");
   const count = (c) => [...states].filter((s) => s === c).length;
-
-  main.innerHTML = `
-    <div class="crumb no-print"><a href="#/">전체 현황</a> › <a href="#/pc/${esc(j.pc_id)}">${esc(pc.name || "PC")}</a> › 렌더링</div>
-    <div class="headline">
-      <div><h1>${esc(sceneName(j))}</h1>
-        <div class="chips">${statusChip(j, pc.online !== false)}<span class="chip cut">${APP[j.app] || esc(j.app)}</span>
-          ${j.renderer ? `<span class="chip cut">${esc(j.renderer)}</span>` : ""}<span class="chip cut">${esc(pc.name || "")}</span></div></div>
-      <div class="no-print controls job-controls">${jobControls(j, pc)}${remoteBtn(pc, false)}${!active ? `<button class="btn ghost" onclick="window.print()">리포트 인쇄 / PDF</button>` : ""}</div>
-    </div>
+  return `<div class="dh"><div style="min-width:0"><h2>${esc(sceneName(j))}</h2>
+      <div class="chips">${statusChip(j, pc.online !== false)}<span class="chip">${APP[j.app] || esc(j.app)}</span>${j.camera ? `<span class="chip">${ic("camera")}${esc(j.camera)}</span>` : ""}
+        ${j.renderer ? `<span class="chip">${esc(j.renderer)}</span>` : ""}</div></div>
+      <div class="ctl">${jobControls(j, pc)}${!active ? `<button class="btn ghost" onclick="window.print()">${ic("print")}리포트 인쇄</button>` : ""}
+        <a class="btn ghost icon" href="#/" aria-label="닫기">${ic("x")}</a></div></div>
     ${cmdStatus(d.commands, j.id)}
-    <div class="hero">
-      <div class="card cut now-frame">${nowPanel}</div>
-      ${lastPanel}
-      <div class="card cut">${stats}</div>
+    <div class="hero3">
+      <div class="panel">${nowP}</div>
+      ${lastSrc ? `<div class="lastimg" data-zoom="${lastSrc}" data-cap="최근 완료 프레임 ${lastDone ?? ""}"><img src="${lastSrc}" alt="최근 완료 프레임"><span class="cap">최근 완료${lastDone != null && j.expected > 1 ? ` · 프레임 ${lastDone}` : ""}</span></div>`
+        : `<div class="lastimg"><span class="dim">완료된 프레임 이미지가 아직 없어요</span></div>`}
+      <div class="panel">${stats}</div>
     </div>
-    <div class="progress-row">
-      <div class="bar big ${barClass(j)}"><i style="width:${p ?? 0}%"></i></div>
-      <div class="legend"><span><i class="sw D"></i>완료 ${count("D")}</span>${active ? `<span><i class="sw R"></i>렌더링 중 ${count("R")}</span><span><i class="sw Q"></i>남음 ${count("Q")}</span>` : (count("N") ? `<span><i class="sw N"></i>렌더링 안 됨 ${count("N")}</span>` : "")}
-        ${count("X") ? `<span><i class="sw X"></i>문제 ${count("X")}</span>` : ""}<span class="faint">렌더링 설정: ${esc(frameSpecText(j))}</span></div>
-    </div>
-    ${strip}
-    ${nums.length > 1 ? `<div class="section-title"><h2>프레임</h2><span class="dim" style="font-size:13px">완료된 칸을 누르면 이미지를 볼 수 있어요</span></div>
-    <div class="card cut"><div class="grid ${many ? "tiny" : ""}" style="${many ? "--cell:12px;--cellh:12px" : ""}">${cells}</div></div>` : ""}
-    <div class="cols">
-      <div><div class="section-title"><h2>타임라인</h2></div><div class="card cut">${timeline(d.events)}</div></div>
-      <div><div class="section-title"><h2>${active ? "프레임별 렌더링 시간" : "작업 리포트"}</h2></div>
-        <div class="card cut">${report(j, nums, secs, active)}</div></div>
+    <div class="dsec"><div class="bar ${barClass(j)}" style="height:8px"><i style="width:${p ?? 0}%"></i></div>
+      <div class="legend"><span><i class="sw D"></i>완료 ${count("D")}</span>${active ? `<span><i class="sw R"></i>렌더링 중 ${count("R")}</span><span><i class="sw"></i>남음 ${count("Q")}</span>` : (count("N") ? `<span><i class="sw N"></i>렌더링 안 됨 ${count("N")}</span>` : "")}
+        ${count("X") ? `<span><i class="sw X"></i>문제 ${count("X")}</span>` : ""}<span class="faint">렌더링 설정 ${esc(frameSpecText(j))}</span></div></div>
+    ${recent.length ? `<div class="dsec"><h3>최근 완료 프레임</h3><div class="strip">${recent.map((i) => `<figure data-zoom="${timg(nums[i])}" data-cap="프레임 ${nums[i]}"><img src="${timg(nums[i])}" alt="" loading="lazy"><figcaption>${nums[i]}</figcaption></figure>`).join("")}</div></div>` : ""}
+    ${nums.length > 1 ? `<div class="dsec"><h3>프레임 지도<span>완료된 칸을 누르면 이미지를 볼 수 있어요</span></h3>
+      <div class="panel"><div class="grid ${many ? "tiny" : ""}" style="${many ? "--cell:12px;--cellh:12px" : ""}">${cells}</div></div></div>` : ""}
+    <div class="dsec two">
+      <div><h3>타임라인</h3><div class="panel">${timeline(d.events)}</div></div>
+      <div><h3>${active ? "프레임별 렌더링 시간" : "작업 리포트"}</h3><div class="panel">${report(j, nums, secs, active)}</div></div>
     </div>`;
 }
-
 function problemReason(events) {
   const e = [...events].reverse().find((x) => x.level === "error" || x.level === "warn");
   if (!e) return "";
   return (e.body || e.title || "").split("\n").slice(1).join(" ") || e.title;
 }
-
 function report(j, nums, secs, active) {
   const vals = secs.filter((x) => x > 0);
   let h = "";
   if (!active) {
     h += `<dl class="kv">
-      <dt>씬</dt><dd style="word-break:break-all">${esc(j.scene || "-")}</dd>
+      <dt>파일</dt><dd>${esc(j.scene || "-")}</dd>
       <dt>결과</dt><dd>${(RESULT[j.result] || ["-"])[0]}</dd>
       <dt>프레임</dt><dd class="num">${j.done || 0} / ${j.expected ?? "?"}</dd>
-      <dt>시작 → 종료</dt><dd class="num">${stamp(j.started)} → ${j.ended ? stamp(j.ended) : "-"}</dd>
+      <dt>시작</dt><dd class="num">${stamp(j.started)}</dd><dt>종료</dt><dd class="num">${j.ended ? stamp(j.ended) : "-"}</dd>
       <dt>총 소요</dt><dd>${fmtDur((j.ended || now()) - j.started)}</dd>
-      ${vals.length ? `<dt>프레임 시간</dt><dd>평균 ${fmtDur(vals.reduce((a, b) => a + b, 0) / vals.length)} · 최소 ${fmtDur(Math.min(...vals))} · 최대 ${fmtDur(Math.max(...vals))}</dd>` : ""}
-      <dt>출력</dt><dd style="word-break:break-all">${(j.outputs || []).map((o) => esc(dir(o))).join("<br>") || "저장 안 함"}</dd>
-    </dl>`;
+      ${vals.length ? `<dt>프레임 시간</dt><dd>평균 ${fmtDur(vals.reduce((a, b) => a + b, 0) / vals.length)}, 최소 ${fmtDur(Math.min(...vals))}, 최대 ${fmtDur(Math.max(...vals))}</dd>` : ""}
+      <dt>저장 위치</dt><dd>${(j.outputs || []).map((o) => esc(dir(o))).join("<br>") || "저장 안 함"}</dd></dl>`;
   }
   if (vals.length > 1) {
     const W = 600, H = 150, max = Math.max(...vals), n = secs.length, bw = W / n;
     const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-    const bars = secs.map((s, i) => s > 0 ? `<rect x="${(i * bw).toFixed(2)}" y="${(H - s / max * (H - 10)).toFixed(1)}" width="${Math.max(1, bw - (n < 120 ? 1.5 : 0)).toFixed(2)}" height="${(s / max * (H - 10)).toFixed(1)}" fill="${s > avg * 2 ? "#F5A524" : "#B5D334"}"><title>프레임 ${nums[i]} · ${fmtDur(s)}</title></rect>` : "").join("");
+    const bars = secs.map((s, i) => s > 0 ? `<rect x="${(i * bw).toFixed(2)}" y="${(H - s / max * (H - 10)).toFixed(1)}" width="${Math.max(1, bw - (n < 120 ? 1.5 : 0)).toFixed(2)}" height="${(s / max * (H - 10)).toFixed(1)}" rx="1" fill="${s > avg * 2 ? "#F5A524" : "#B5D334"}"><title>프레임 ${nums[i]}: ${fmtDur(s)}</title></rect>` : "").join("");
     const ay = (H - avg / max * (H - 10)).toFixed(1);
-    h += `<div class="chart" style="margin-top:${active ? 0 : 16}px"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bars}
+    h += `<div class="chart" style="margin-top:${active ? 0 : 16}px"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="프레임별 렌더링 시간">${bars}
       <line x1="0" x2="${W}" y1="${ay}" y2="${ay}" stroke="#ECE51C" stroke-dasharray="4 4" stroke-width="1"/></svg>
-      <div class="meta" style="margin-top:6px"><span><i class="sw D"></i>프레임별 시간</span><span><i class="sw" style="background:var(--warn)"></i>평균의 2배 이상</span><span>점선: 평균 ${fmtDur(avg)}</span></div></div>`;
+      <div class="legend"><span><i class="sw D"></i>프레임별 시간</span><span><i class="sw" style="background:var(--warn)"></i>평균의 2배 이상</span><span>점선은 평균 ${fmtDur(avg)}</span></div></div>`;
   } else if (active) {
     h += `<div class="empty-note">프레임이 2장 이상 끝나면 그래프가 나와요.</div>`;
   }
   return h;
 }
 
+// ------------------------------------------------------------------ 갱신 루프 + 라우터
+let timer = null;
+function stopTimer() { clearTimeout(timer); timer = null; }
+async function tick() {
+  stopTimer();
+  try {
+    await dashboard();
+    if (drawerId) put($("#drawerPanel"), await drawer(drawerId));
+    document.body.classList.remove("locked");
+    $("#logout").hidden = false;
+  } catch (e) {
+    if (e.message === "login") return;
+    console.error(e);
+    $("#synced").innerHTML = `<i class="dot err"></i>연결 오류: ${esc(e.message)}`;
+  }
+  timer = setTimeout(tick, document.hidden ? 30000 : 5000);
+}
+function route() {
+  const m = (location.hash || "").match(/^#\/job\/([\w.\-]+)/);
+  drawerId = m ? m[1] : null;
+  const dr = $("#drawer");
+  if (drawerId) {
+    if (dr.hidden) { $("#drawerPanel").__h = null; $("#drawerPanel").innerHTML = `<div class="loading" style="padding-top:120px">불러오는 중</div>`; }
+    dr.hidden = false;
+    document.body.style.overflow = "hidden";
+  } else {
+    dr.hidden = true;
+    document.body.style.overflow = "";
+  }
+  tick();
+}
+$("#drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") location.hash = "#/"; });
+window.addEventListener("hashchange", route);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 route();

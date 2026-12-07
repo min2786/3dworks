@@ -254,7 +254,7 @@ _gpu_cache = {"t": 0, "v": []}
 
 
 def system_info(apps_alive):
-    info = {"hostname": socket.gethostname(), "agent": AGENT_VERSION, "apps": apps_alive}
+    info = {"hostname": socket.gethostname(), "agent": AGENT_VERSION, "apps": apps_alive, "os": os_name()}
     if mu.psutil:
         ps = mu.psutil
         info["cpu"] = ps.cpu_percent(None)
@@ -277,6 +277,23 @@ def system_info(apps_alive):
     return info
 
 
+def os_name():
+    """예: Windows 11 Pro (빌드 22000 이상은 11)"""
+    import platform
+    if sys.platform != "win32":
+        return platform.platform(terse=True)
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as k:
+            name = winreg.QueryValueEx(k, "ProductName")[0]
+            build = int(winreg.QueryValueEx(k, "CurrentBuildNumber")[0])
+        if build >= 22000:
+            name = name.replace("Windows 10", "Windows 11")
+        return name
+    except Exception:
+        return f"Windows {platform.release()}"
+
+
 def gpu_info():
     if time.time() - _gpu_cache["t"] < 25:
         return _gpu_cache["v"]
@@ -286,12 +303,13 @@ def gpu_info():
     if exe:
         try:
             flags = 0x08000000 if sys.platform == "win32" else 0
-            res = subprocess.run([exe, "--query-gpu=name,utilization.gpu,temperature.gpu",
+            res = subprocess.run([exe, "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
                                   "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10,
                                  creationflags=flags)
             for line in res.stdout.strip().splitlines():
-                name, util, temp = [x.strip() for x in line.split(",")]
-                out.append({"name": name, "util": int(float(util)), "temp": int(float(temp))})
+                name, util, temp, mu_, mt = [x.strip() for x in line.split(",")]
+                out.append({"name": name, "util": int(float(util)), "temp": int(float(temp)),
+                            "mem": round(float(mu_) / 1024, 1), "mem_total": round(float(mt) / 1024, 1)})
         except Exception:
             pass
     _gpu_cache["v"] = out
