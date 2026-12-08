@@ -125,7 +125,9 @@ class SettingsApp:
         f = self.card(body, "텔레그램 알림")
         self.v_token = tk.StringVar(value=st.get("telegram_token", ""))
         self.v_chat = tk.StringVar(value=st.get("telegram_chat", ""))
-        self.v_tg = tk.StringVar(value="봇 토큰은 텔레그램 @BotFather 에서 받아요.")
+        self.v_tg = tk.StringVar(value="웹 대시보드 › 설정 › 알림에서 관리하고 있어요. 그쪽 설정이 여기보다 우선해요."
+                                 if st.get("web_notify") else "봇 토큰은 텔레그램 @BotFather 에서 받아요. "
+                                 "웹 대시보드 › 설정 › 알림에서도 설정할 수 있어요.")
         self.row(f, 1, "봇 토큰", ttk.Entry(f, textvariable=self.v_token, show="•"))
         self.row(f, 2, "Chat ID", ttk.Entry(f, textvariable=self.v_chat),
                  ttk.Button(f, text="찾기", style="Ghost.TButton", command=self.find_chat))

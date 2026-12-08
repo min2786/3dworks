@@ -54,6 +54,8 @@ class Cloud:
         self.jobs, self.events, self.images, self.info = {}, [], {}, None
         self.commands, self.cmd_results = [], []
         self.queue_snap = None  # 렌더 대기열 요약 (바뀔 때만 보냄)
+        self.notify_v = cfg.get("web_notify_v")  # 웹 설정 > 알림 의 버전 (바뀌면 poll 응답에 새 설정이 옴)
+        self.on_notify = None
         self._last_poll = 0.0
         self.wake = threading.Event()
         self.stopped = False
@@ -126,6 +128,7 @@ class Cloud:
             self._last_info = now
             info = system_info(apps_alive)
             info["shot_kind"] = self.shot_kind
+            info["notify_v"] = self.notify_v
             with self.lock:
                 self.info = info
             self.wake.set()
@@ -180,10 +183,17 @@ class Cloud:
             if time.time() - self._last_poll >= 4:  # 웹에서 보낸 원격 명령 확인
                 self._last_poll = time.time()
                 try:
-                    r = requests.get(self.url + "/api/agent/poll", timeout=15,
+                    r = requests.get(self.url + "/api/agent/poll", timeout=15, params={"nv": self.notify_v or ""},
                                      headers={"authorization": f"Bearer {self.token}"})
                     if r.status_code == 200:
-                        cmds = r.json().get("commands", [])
+                        data = r.json()
+                        if data.get("notify") and self.on_notify:
+                            try:
+                                self.on_notify(data["notify"])
+                                self.notify_v = data["notify"].get("v")
+                            except Exception:
+                                log.exception("알림 설정 적용 실패")
+                        cmds = data.get("commands", [])
                         if cmds:
                             log.info("원격 명령 수신: %s", [c["action"] for c in cmds])
                             with self.lock:

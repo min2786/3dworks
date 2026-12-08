@@ -46,6 +46,13 @@ from scripts_installer import resource_dir  # noqa: E402
 log = logging.getLogger("sidrm")
 
 APP_LABEL = {"max": "3ds Max", "ae": "After Effects"}
+# 알림 종류(kind) → 웹 설정 > 알림 의 항목
+KIND_CAT = {"start": "start", "progress": "progress", "ok": "done", "error": "problem", "crash": "problem",
+            "partial": "problem", "unknown": "problem", "ae_fail": "problem", "stopped": "user_stop",
+            "stall": "stall", "idle": "stall", "resume": "stall", "disk": "disk", "queue": "queue",
+            "update": "update", "command": "command"}
+DEFAULT_KIND_ON = {"command": False}
+
 DEFAULT_ALERTS = {
     "start_notify_after_seconds": 60,
     "min_render_minutes": 2,
@@ -112,6 +119,19 @@ def apply_settings(cfg, st):
                          "chat_id": st.get("telegram_chat", "")}
         if "telegram" not in enabled:
             enabled.append("telegram")
+    wn = st.get("web_notify")  # 웹 대시보드 설정 > 알림 (있으면 이쪽이 우선)
+    if wn:
+        tgc = wn.get("telegram") or {}
+        if tgc.get("token") and tgc.get("chat_id"):
+            n["telegram"] = {**n.get("telegram", {}), "bot_token": tgc["token"], "chat_id": str(tgc["chat_id"])}
+            if "telegram" not in enabled:
+                enabled.append("telegram")
+        elif "telegram" in enabled:
+            enabled.remove("telegram")  # 웹에서 연동을 해제함
+        cfg.setdefault("alerts", {})["kinds"] = wn.get("kinds") or {}
+        if wn.get("progress_step") is not None:
+            cfg["alerts"]["progress_every_percent"] = int(wn["progress_step"])
+        cfg["web_notify_v"] = wn.get("v")
     n["enabled"] = enabled
     if st.get("gpu_render") is not None:
         cfg.setdefault("apps", {}).setdefault("max", {})["cpu_idle_check"] = not st["gpu_render"]
@@ -134,6 +154,7 @@ def load_config(path):
 
 class Monitor:
     def __init__(self, cfg):
+        self.cfg = cfg
         g = cfg.get("general", {})
         self.pc = g.get("pc_name") or socket.gethostname()
         self.spool = Path(g.get("spool_dir", "C:/SIDRenderMonitor/events"))
@@ -149,6 +170,7 @@ class Monitor:
         self.proc_missing, self.disk_alerted, self.children = {}, {}, {}
         self._last_proc = self._last_disk = self._last_clean = self._last_stage = 0.0
         self.cloud = Cloud(cfg, DATA)
+        self.cloud.on_notify = self.apply_web_notify
         self.pending_cmds = {}  # 3ds Max 스크립트 응답을 기다리는 명령 {id: 마감 시각}
         self._force_shot = False
         self.vray_log = os.path.expandvars(self.apps.get("max", {}).get("vray_log", "%TEMP%\\vraylog.txt"))
@@ -212,12 +234,28 @@ class Monitor:
         self.save_state()
         self.cleanup()
 
+    def apply_web_notify(self, wn):
+        """웹 설정 > 알림 을 받아 저장하고 바로 적용 (텔레그램 연동·알림 종류·진행률 간격)."""
+        st = read_settings()
+        st["web_notify"] = wn
+        write_settings(st)
+        cfg = apply_settings({"notify": {"enabled": [x for x in self.cfg.get("notify", {}).get("enabled", []) if x != "telegram"]}}, st)
+        self.outbox = Outbox(build_notifiers({**self.cfg, "notify": cfg["notify"]}, DATA))
+        self.alerts.update(kinds=cfg["alerts"].get("kinds", {}),
+                           progress_every_percent=cfg["alerts"].get("progress_every_percent", self.alerts["progress_every_percent"]))
+        self.cloud.refresh_info()  # 웹에 '적용됨'이 바로 보이게
+        log.info("웹에서 바꾼 알림 설정 적용 (텔레그램 %s)", "켜짐" if any(type(x).__name__ == "TelegramNotifier" for x in self.outbox.notifiers) else "꺼짐")
+
     def send(self, text, image=None, level="info", job=None, kind=None, mirror=True):
         log.info("알림: %s", text.splitlines()[0])
         if mirror and self.cloud.enabled:
             self.cloud.event(job["id"] if job else None, level, kind, text)
             if level in ("warn", "error"):
                 self._force_shot = True
+        cat = KIND_CAT.get(kind)
+        if cat and self.alerts.get("kinds", {}).get(cat, DEFAULT_KIND_ON.get(cat, True)) is False:
+            log.info("알림 끔(%s): 메신저로는 보내지 않음", cat)
+            return
         if job and self.cloud.enabled:
             text += f"\n🔗 {self.cloud.job_url(job['id'])}"
         self.outbox.send(text, image)
@@ -894,7 +932,7 @@ class Monitor:
             eta = self.eta(job)
             self.send(f"⏳ 렌더링 {mark}% · {self.pc}\n{self.scene(job)}\n{self.frames_str(job)} · "
                       f"경과 {mu.fmt_dur(time.time() - job['started'])}"
-                      + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else ""), job=job, mirror=False)
+                      + (f" · 남은 시간 약 {mu.fmt_dur(eta)}" if eta else ""), job=job, kind="progress", mirror=False)
 
     # ------------------------------------------------------------ 명령
     def handle_commands(self):

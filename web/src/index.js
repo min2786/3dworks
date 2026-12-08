@@ -167,8 +167,12 @@ async function agentApi(req, env, url) {
       await env.DB.batch(rows.map((r) => env.DB.prepare("UPDATE commands SET status = 'sent' WHERE id = ?").bind(r.id)));
     }
     const pre = `${pc.id}.`;
-    return J({ commands: rows.map((r) => ({ id: r.id, action: r.action, args: parse(r.args, {}),
-      job: r.job_id && r.job_id.startsWith(pre) ? r.job_id.slice(pre.length) : null })) });
+    const out = { commands: rows.map((r) => ({ id: r.id, action: r.action, args: parse(r.args, {}),
+      job: r.job_id && r.job_id.startsWith(pre) ? r.job_id.slice(pre.length) : null })) };
+    // 웹에서 바꾼 알림 설정: PC가 가진 버전(nv)과 다를 때만 보냄
+    const n = await getSetting(env, "notify");
+    if (n && String(n.v) !== String(url.searchParams.get("nv") || "")) out.notify = n;
+    return J(out);
   }
 
   if (p === "/api/agent/sync" && req.method === "POST") {
@@ -195,7 +199,7 @@ async function agentApi(req, env, url) {
       stmts.push(env.DB.prepare("UPDATE pcs SET offline_alerted = NULL WHERE id = ?").bind(pc.id));
       stmts.push(env.DB.prepare("INSERT INTO events (pc_id, ts, level, kind, title, body) VALUES (?, ?, 'ok', 'online', ?, ?)")
         .bind(pc.id, t, `🔌 PC 다시 연결됨 · ${pc.name}`, msg.split("\n").slice(1).join("\n")));
-      await telegram(env, msg + (env.PUBLIC_URL ? `\n🔗 ${env.PUBLIC_URL}/#/pc/${pc.id}` : ""));
+      await telegram(env, msg, "offline");
     }
     if (body.info) {
       stmts.push(env.DB.prepare("UPDATE pcs SET last_seen = ?, info = ? WHERE id = ?")
@@ -286,6 +290,45 @@ async function webApi(req, env, url) {
     return J({ now: nowS(), password_changed: st ? st.changed : null });
   }
   if (p === "/api/settings/password" && m === "POST") return await changePassword(req, env);
+  if (p === "/api/settings/notify" && m === "GET") return J({ now: nowS(), notify: notifyOut(await getNotify(env)) });
+  if (p === "/api/settings/notify" && m === "POST") {
+    const b = await req.json().catch(() => ({}));
+    const cur = await getNotify(env);
+    const next = {
+      telegram: {
+        // 토큰 칸을 비워 두면 저장된 토큰을 그대로 둔다 (화면에는 끝 4자리만 보여줌). clear: true 면 연동 해제
+        token: b.clear ? "" : (typeof b.token === "string" && b.token.trim() ? b.token.trim() : cur.telegram.token),
+        chat_id: b.clear ? "" : String(b.chat_id ?? cur.telegram.chat_id ?? "").trim(),
+      },
+      kinds: { ...cur.kinds, ...(b.kinds || {}) },
+      progress_step: [0, 10, 25, 50].includes(Number(b.progress_step)) ? Number(b.progress_step) : cur.progress_step,
+      url: url.origin,  // 알림 속 대시보드 링크
+      v: nowS(),
+    };
+    await setSetting(env, "notify", next).run();
+    return J({ ok: true, notify: notifyOut(next) });
+  }
+  if (p === "/api/settings/notify/test" && m === "POST") {
+    const b = await req.json().catch(() => ({}));
+    const n = await getNotify(env);
+    const token = (b.token || "").trim() || n.telegram.token, chat = String(b.chat_id || n.telegram.chat_id || "").trim();
+    if (!token || !chat) return J({ error: "봇 토큰과 Chat ID를 먼저 입력해 주세요" }, 400);
+    const r = await tg(token, "sendMessage", { chat_id: chat, text: "✅ SID RenderFarm 테스트 알림이에요. 이 채팅방으로 렌더링 알림이 와요." });
+    return r.ok ? J({ ok: true }) : J({ error: tgError(r) }, 400);
+  }
+  if (p === "/api/settings/notify/find-chat" && m === "POST") {
+    const b = await req.json().catch(() => ({}));
+    const token = (b.token || "").trim() || (await getNotify(env)).telegram.token;
+    if (!token) return J({ error: "봇 토큰을 먼저 입력해 주세요" }, 400);
+    const r = await tg(token, "getUpdates", { limit: 50 });
+    if (!r.ok) return J({ error: tgError(r) }, 400);
+    const chats = new Map();
+    for (const u of r.result || []) {
+      const c = (u.message || u.channel_post || u.my_chat_member || {}).chat;
+      if (c) chats.set(String(c.id), { id: String(c.id), title: c.title || [c.first_name, c.last_name].filter(Boolean).join(" ") || c.username || "", type: c.type });
+    }
+    return J({ chats: [...chats.values()] });
+  }
 
   if (p === "/api/overview" && m === "GET") {
     const pcs = (await DB.prepare("SELECT * FROM pcs ORDER BY created").all()).results;
@@ -319,15 +362,28 @@ async function webApi(req, env, url) {
     return J({ code, expires });
   }
 
-  if (p === "/api/events" && m === "GET") {  // 이벤트 기록 페이지 (8개씩)
+  if (p === "/api/events" && m === "GET") {  // 이벤트 기록 (대시보드 8개씩, 이벤트 페이지는 per·종류·검색)
     const pcId = url.searchParams.get("pc");
     const page = Math.max(0, Number(url.searchParams.get("page") || 0));
-    const where = pcId ? "WHERE pc_id = ?" : "";
-    const args = pcId ? [pcId] : [];
-    const total = (await DB.prepare(`SELECT COUNT(*) AS n FROM events ${where}`).bind(...args).first()).n;
-    const events = (await DB.prepare(`SELECT * FROM events ${where} ORDER BY ts DESC LIMIT 8 OFFSET ?`)
-      .bind(...args, page * 8).all()).results;
-    return J({ now: nowS(), events, total, page, per: 8 });
+    const per = Math.min(100, Math.max(1, Number(url.searchParams.get("per") || 8)));
+    const conds = [], args = [];
+    if (pcId) { conds.push("e.pc_id = ?"); args.push(pcId); }
+    const g = url.searchParams.get("group");
+    if (g === "problem") conds.push("e.level IN ('warn','error')");
+    else if (g === "done") conds.push("(e.kind = 'ok' OR (e.level = 'ok' AND e.kind NOT IN ('command','online')))");
+    else if (g === "start") conds.push("e.kind IN ('start','resume')");
+    else if (g === "remote") conds.push("e.kind = 'command'");
+    else if (g === "system") conds.push("e.kind IN ('offline','online','update','disk','queue')");
+    const q = String(url.searchParams.get("q") || "").trim();
+    if (q) { conds.push("(e.title LIKE ? OR e.body LIKE ? OR j.scene LIKE ?)"); args.push(`%${q}%`, `%${q}%`, `%${q}%`); }
+    const since = Number(url.searchParams.get("since") || 0);
+    if (since) { conds.push("e.ts >= ?"); args.push(since); }
+    const where = conds.length ? "WHERE " + conds.join(" AND ") : "";
+    const from = "FROM events e LEFT JOIN jobs j ON j.id = e.job_id";
+    const total = (await DB.prepare(`SELECT COUNT(*) AS n ${from} ${where}`).bind(...args).first()).n;
+    const events = (await DB.prepare(`SELECT e.*, j.scene AS job_scene, j.camera AS job_camera, j.app AS job_app ${from} ${where} ORDER BY e.ts DESC LIMIT ? OFFSET ?`)
+      .bind(...args, per, page * per).all()).results;
+    return J({ now: nowS(), events, total, page, per });
   }
 
   const pjM = p.match(/^\/api\/pcs\/([\w]+)\/jobs$/);
@@ -470,14 +526,43 @@ async function dayStats(DB, id, since, days = 1) {
   return { since, ...today, yday };
 }
 
-async function telegram(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+// ------------------------------------------------------------------ 알림 설정 (웹 설정 > 알림)
+// 웹에서 저장한 텔레그램 연동·알림 종류는 D1 settings.notify 에 있고, PC 앱이 poll 로 받아 같은 설정으로 보낸다.
+const NOTIFY_KINDS = ["start", "progress", "done", "problem", "user_stop", "stall", "disk", "queue", "offline", "update", "command"];
+async function getNotify(env) {
+  const n = (await getSetting(env, "notify")) || {};
+  const kinds = Object.fromEntries(NOTIFY_KINDS.map((k) => [k, true]));
+  kinds.command = false;  // 원격 명령 결과는 기본으로 끔 (웹에서 직접 누른 것이라)
+  return {
+    telegram: { token: env.TELEGRAM_BOT_TOKEN || "", chat_id: env.TELEGRAM_CHAT_ID || "", ...(n.telegram || {}) },
+    kinds: { ...kinds, ...(n.kinds || {}) }, progress_step: n.progress_step ?? 25, v: n.v || null,
+    url: env.PUBLIC_URL || n.url || "",
+  };
+}
+function notifyOut(n) {  // 화면에는 토큰 끝 4자리만
+  const t = n.telegram.token || "";
+  return { telegram: { has_token: !!t, token_hint: t ? `••••${t.slice(-4)}` : "", chat_id: n.telegram.chat_id || "" },
+    kinds: n.kinds, progress_step: n.progress_step, v: n.v };
+}
+async function tg(token, method, body) {
   try {
-    await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text }),
-    });
-  } catch (e) { console.error("telegram", e); }
+    const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return await r.json();
+  } catch (e) { return { ok: false, description: String(e) }; }
+}
+function tgError(r) {
+  const d = String(r.description || "");
+  if (/unauthorized/i.test(d) || r.error_code === 404) return "봇 토큰이 맞지 않아요. BotFather가 준 토큰을 다시 확인해 주세요";
+  if (/chat not found/i.test(d)) return "Chat ID를 찾을 수 없어요. 봇에게 먼저 아무 메시지나 보낸 뒤 'Chat ID 찾기'를 눌러 주세요";
+  return `텔레그램 오류: ${d || "알 수 없음"}`;
+}
+async function telegram(env, text, kind) {
+  const n = await getNotify(env);
+  if (!n.telegram.token || !n.telegram.chat_id || (kind && n.kinds[kind] === false)) return;
+  if (n.url) text += `\n🔗 ${n.url}/#/`;
+  const r = await tg(n.telegram.token, "sendMessage", { chat_id: n.telegram.chat_id, text });
+  if (!r.ok) console.error("telegram", r.description);
 }
 
 async function checkOffline(env) {
@@ -505,7 +590,7 @@ async function checkOffline(env) {
         .bind(pc.id, jobs[0] ? jobs[0].id : null, t, jobs.length ? "error" : "warn", title, body),
     ]);
     // 렌더링 중이 아니었으면 조용히 기록만 (퇴근 후 PC를 끈 경우)
-    if (jobs.length) await telegram(env, `${title}\n${body}` + (env.PUBLIC_URL ? `\n🔗 ${env.PUBLIC_URL}/#/pc/${pc.id}` : ""));
+    if (jobs.length) await telegram(env, `${title}\n${body}`, "offline");
   }
 }
 

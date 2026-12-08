@@ -29,10 +29,10 @@
     <nav class="nav" id="nav">
       <a href="#/" data-sec="top"><svg><use href="#i-home"/></svg>대시보드</a>
       <a href="#/" data-sec="sec-now"><svg><use href="#i-render"/></svg>현재 렌더링</a>
-      <a href="#/" data-sec="sec-queue"><svg><use href="#i-queue"/></svg>렌더링 대기열</a>
+      <a href="#/queue" data-view="queue"><svg><use href="#i-queue"/></svg>렌더링 대기열</a>
       <a href="#/" data-sec="sec-history"><svg><use href="#i-history"/></svg>렌더링 기록</a>
-      <a href="#/" data-sec="sec-events"><svg><use href="#i-bell"/></svg>이벤트</a>
-      <a href="#/" data-sec="sec-settings"><svg><use href="#i-settings"/></svg>설정</a>
+      <a href="#/events" data-view="events"><svg><use href="#i-bell"/></svg>이벤트</a>
+      <a href="#/settings" data-view="settings"><svg><use href="#i-settings"/></svg>설정</a>
     </nav>
     <div class="side-pc" id="sidePc"></div>
     <button class="side-logout" id="logout" hidden><svg><use href="#i-logout"/></svg>로그아웃</button>
@@ -63,10 +63,10 @@
 
   <nav class="tabbar" id="tabbar" aria-label="빠른 이동">
     <a href="#/" data-sec="top"><svg><use href="#i-home"/></svg>홈</a>
-    <a href="#/" data-sec="sec-queue"><svg><use href="#i-queue"/></svg>대기열</a>
+    <a href="#/queue" data-view="queue"><svg><use href="#i-queue"/></svg>대기열</a>
     <a href="#/" data-sec="sec-history"><svg><use href="#i-history"/></svg>기록</a>
-    <a href="#/" data-sec="sec-events"><svg><use href="#i-bell"/></svg>이벤트</a>
-    <a href="#/" data-sec="sec-settings"><svg><use href="#i-settings"/></svg>설정</a>
+    <a href="#/events" data-view="events"><svg><use href="#i-bell"/></svg>이벤트</a>
+    <a href="#/settings" data-view="settings"><svg><use href="#i-settings"/></svg>설정</a>
   </nav>
 </div>
 
@@ -111,6 +111,8 @@
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></symbol>
     <symbol id="i-print" viewBox="0 0 24 24"><path d="M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></symbol>
   </defs>

@@ -76,6 +76,7 @@ async function api(path, opts = {}) {
 
 // ------------------------------------------------------------------ 상태
 const S = {
+  view: "home", tab: null, evPage: 0, evGroup: "", evQ: "", evWhen: "all", notify: null,
   pcId: store.get("sid.pc", null), pcs: [], pc: null, d: null, jobs: null, events: null, job: null,
   range: store.get("sid.range", "today"), q: "", filter: "", when: "all", pageJobs: 0, pageEv: 0,
   samples: store.get("sid.samples", []),  // GPU/CPU 사용률 기록 (작은 추이 그래프용)
@@ -157,7 +158,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!$("#lightbox").hidden) { $("#lightbox").hidden = true; return; }
     if (!$("#modal").hidden) { closeModal(); return; }
-    if (!$("#drawer").hidden) { location.hash = "#/"; }
+    if (!$("#drawer").hidden) { closeDrawer(); }
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#search").focus(); }
 });
@@ -250,7 +251,7 @@ function showLogin() {
     try {
       await api("/api/login", { method: "POST", body: { password: $("#pw").value } });
       document.body.classList.remove("locked");
-      built = false;
+      builtView = null;
       main.__h = null; main.innerHTML = SKEL_MAIN; main.setAttribute("aria-busy", "true");
       route();
     } catch (err) { $("#loginErr").textContent = err.message === "login" ? "비밀번호가 맞지 않아요" : err.message; }
@@ -259,9 +260,9 @@ function showLogin() {
 $("#logout").addEventListener("click", async () => { await fetch("/api/logout"); showLogin(); });
 
 // ------------------------------------------------------------------ 대시보드 뼈대 (한 번만 만든다)
-let built = false;
+let builtView = null;  // 지금 만들어 둔 화면: home | queue | events | settings:<탭>
 function buildDashboard() {
-  built = true;
+  builtView = "home";
   main.__h = null; main.removeAttribute("aria-busy");
   main.innerHTML = `
     <section class="hello" id="top">
@@ -276,7 +277,7 @@ function buildDashboard() {
     <section class="panel g-pc" id="sec-pc"></section>
     <section class="panel g-queue" id="sec-queue"></section>
     <section class="panel g-events" id="sec-events">
-      <div class="ph"><h2>${ic("bell")}이벤트 타임라인</h2></div><div id="evBody"></div></section>
+      <div class="ph"><h2>${ic("bell")}이벤트 타임라인</h2><div class="sp"><a class="btn ghost sm" href="#/events">자세히${ic("right")}</a></div></div><div id="evBody"></div></section>
     <section class="panel g-history" id="sec-history">
       <div class="ph"><h2>${ic("history")}렌더링 기록</h2>
         <div class="sp tool">
@@ -284,8 +285,7 @@ function buildDashboard() {
           <select id="fRes" aria-label="결과"><option value="">모든 결과</option><option value="ok">정상 완료</option><option value="problem">문제 있음</option><option value="active">렌더링 중</option></select>
           <button class="btn ghost sm" id="export">${ic("download")}내보내기</button>
         </div></div>
-      <div id="histBody"></div></section>
-    <section class="panel g-settings" id="sec-settings"></section>`;
+      <div id="histBody"></div></section>`;
   $$("[data-range]").forEach((b) => b.addEventListener("click", () => { S.range = b.dataset.range; store.set("sid.range", S.range); tick(); }));
   $("#fWhen").addEventListener("change", (e) => { S.when = e.target.value; S.pageJobs = 0; tick(); });
   $("#fRes").addEventListener("change", (e) => { S.filter = e.target.value; S.pageJobs = 0; tick(); });
@@ -301,7 +301,9 @@ let searchT = null;
 $("#search").addEventListener("input", (e) => {
   clearTimeout(searchT);
   searchT = setTimeout(() => {
-    S.q = e.target.value.trim(); S.pageJobs = 0; tick();
+    S.q = e.target.value.trim(); S.pageJobs = 0;
+    if (S.view !== "home") { pendingScroll = "sec-history"; location.hash = "#/"; return; }
+    tick();
     if (S.q) $("#sec-history")?.scrollIntoView({ block: "start" });
   }, 300);
 });
@@ -309,16 +311,22 @@ $("#search").addEventListener("input", (e) => {
 // 메뉴: 같은 화면 안의 구역으로 이동 + 지금 보고 있는 구역 표시
 // 누른 메뉴가 곧바로 켜지고, 그 구역이 화면에 보이는 동안은 그대로 유지한다
 // (현재 렌더링·시스템처럼 한 줄에 나란히 있는 구역은 스크롤 위치만으로 구분할 수 없어서)
-let navPick = null, navLock = 0;
-function setNav(sec) { $$("[data-sec]").forEach((a) => a.classList.toggle("on", a.dataset.sec === sec)); }
+let navPick = null, navLock = 0, pendingScroll = null;
+function setNav(sec) {
+  $$("[data-sec], [data-view]").forEach((a) => a.classList.toggle("on", S.view === "home" ? a.dataset.sec === sec : a.dataset.view === S.view));
+}
 document.addEventListener("click", (e) => {
   const a = e.target.closest("[data-sec]");
   if (!a) return;
   e.preventDefault();
-  if (location.hash.startsWith("#/job/")) location.hash = "#/";
   const sec = a.dataset.sec;
   navPick = sec;
   navLock = Date.now() + 1500;  // 부드러운 스크롤이 끝날 때까지 스크롤 감지가 덮어쓰지 않게
+  if (S.view !== "home" || location.hash.startsWith("#/job/")) {  // 다른 페이지 → 대시보드로 가서 그 구역으로
+    pendingScroll = sec;
+    location.hash = "#/";
+    return;
+  }
   setNav(sec);
   if (sec === "top") window.scrollTo({ top: 0 });
   else document.getElementById(sec)?.scrollIntoView({ block: "start" });
@@ -330,10 +338,11 @@ function inView(id) {
   return r.bottom > 80 && r.top < innerHeight - 40;
 }
 function markNav() {
+  if (S.view !== "home") { setNav(null); return; }
   if (Date.now() < navLock) { setNav(navPick); return; }
   if (navPick && (navPick === "top" ? window.scrollY < 40 : inView(navPick))) { setNav(navPick); return; }
   navPick = null;
-  const ids = ["sec-now", "sec-system", "sec-pc", "sec-queue", "sec-events", "sec-history", "sec-settings"];
+  const ids = ["sec-now", "sec-system", "sec-pc", "sec-queue", "sec-events", "sec-history"];
   let cur = "top", best = -Infinity;
   for (const id of ids) {  // 기준선(140px)을 지난 구역 중 가장 아래 것. 나란히 있으면 왼쪽(앞) 구역
     const el = document.getElementById(id);
@@ -341,8 +350,9 @@ function markNav() {
     if (t <= 140 && t > best + 1) { best = t; cur = id; }
   }
   if (window.scrollY < 40) cur = "top";
-  else if (innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) cur = "sec-settings";  // 맨 아래
+  else if (innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) cur = "sec-history";  // 맨 아래
   if (cur === "sec-pc" || cur === "sec-system") cur = "sec-now";  // 시스템·PC 카드는 현재 렌더링과 같은 줄
+  if (cur === "sec-queue" || cur === "sec-events") cur = "sec-history";  // 대기열·이벤트는 메뉴가 따로 페이지로 감
   setNav(cur);
 }
 window.addEventListener("scroll", markNav, { passive: true });
@@ -358,14 +368,22 @@ function pager(key, d) {
 }
 
 // ------------------------------------------------------------------ 데이터 → 화면
-async function dashboard() {
+async function loadPc() {
   const ov = await api("/api/overview");
   S.pcs = ov.pcs;
-  if (!ov.pcs.length) { renderOnboard(); return; }
+  if (!ov.pcs.length) { renderOnboard(); return null; }
   // 단일 PC 렌더팜: 고른 PC가 없으면 가장 최근에 신호가 온 PC
   let pc = ov.pcs.find((p) => p.id === S.pcId);
   if (!pc) { pc = [...ov.pcs].sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0))[0]; S.pcId = pc.id; store.set("sid.pc", pc.id); }
-  if (!built) buildDashboard();
+  return pc;
+}
+async function dashboard() {
+  const pc = await loadPc();
+  if (!pc) return;
+  if (S.view === "queue") return queuePage(pc);
+  if (S.view === "events") return eventsPage(pc);
+  if (S.view === "settings") return settingsPage(pc);
+  if (builtView !== "home") buildDashboard();
   const [r0] = RANGE[S.range] || RANGE.today;
   const whenSince = S.when === "today" ? dayStart(0) : S.when === "week" ? dayStart(6) : 0;
   const qs = new URLSearchParams({ page: S.pageJobs, ...(S.q ? { q: S.q } : {}), ...(S.filter ? { filter: S.filter } : {}), ...(whenSince ? { since: whenSince } : {}) });
@@ -391,23 +409,27 @@ function sample(info) {
   store.set("sid.samples", S.samples);
 }
 
-function renderAll() {
-  const { pc, d } = S;
+function renderChrome(pc, active) {  // 모든 페이지 공통: 위쪽 상태, 왼쪽 PC 카드
   const info = pc.info || {};
-  const active = d.jobs.find((j) => j.status === "active");
   $("#topTitle").textContent = pc.name;
-  $("#hTitle").textContent = `${pc.name} 렌더팜`;
-  $("#hSub").textContent = pc.online
-    ? (active ? `${APP[active.app] || ""}에서 렌더링하고 있어요.` : "대기 중이에요. 대기열이나 Max에서 렌더링을 시작하면 여기에 바로 나와요.")
-    : `PC 신호가 ${ago(pc.last_seen)}에 끊겼어요. PC가 켜져 있고 SID 렌더 모니터가 실행 중인지 확인해 주세요.`;
-  $$("[data-range]").forEach((b) => b.classList.toggle("on", b.dataset.range === S.range));
   const status = !pc.online ? `<i class="dot err"></i>오프라인` : active ? `<i class="dot run"></i>렌더링 중` : `<i class="dot on"></i>온라인`;
   $("#synced").innerHTML = `${status}<span class="num faint">${clock(now())}</span>`;
   put($("#sidePc"), `<div class="pcbox"><b><i class="dot ${pc.online ? (active ? "run" : "on") : "err"}"></i>${esc(pc.name)}</b>
     <span class="dim" style="font-size:12px">${esc(info.hostname || "")}${info.agent ? ` · v${esc(info.agent)}` : ""}</span>
     ${S.pcs.length > 1 ? `<select id="pcPick" aria-label="PC 바꾸기">${S.pcs.map((p) => `<option value="${esc(p.id)}" ${p.id === pc.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>` : ""}</div>`);
   const pick = $("#pcPick");
-  if (pick && !pick.__b) { pick.__b = 1; pick.addEventListener("change", (e) => { S.pcId = e.target.value; store.set("sid.pc", S.pcId); S.pageJobs = S.pageEv = 0; tick(); }); }
+  if (pick && !pick.__b) { pick.__b = 1; pick.addEventListener("change", (e) => { S.pcId = e.target.value; store.set("sid.pc", S.pcId); S.pageJobs = S.pageEv = S.evPage = 0; builtView = null; tick(); }); }
+}
+function renderAll() {
+  const { pc, d } = S;
+  const info = pc.info || {};
+  const active = d.jobs.find((j) => j.status === "active");
+  renderChrome(pc, active);
+  $("#hTitle").textContent = `${pc.name} 렌더팜`;
+  $("#hSub").textContent = pc.online
+    ? (active ? `${APP[active.app] || ""}에서 렌더링하고 있어요.` : "대기 중이에요. 대기열이나 Max에서 렌더링을 시작하면 여기에 바로 나와요.")
+    : `PC 신호가 ${ago(pc.last_seen)}에 끊겼어요. PC가 켜져 있고 SID 렌더 모니터가 실행 중인지 확인해 주세요.`;
+  $$("[data-range]").forEach((b) => b.classList.toggle("on", b.dataset.range === S.range));
   put($("#kpis"), kpis(active));
   put($("#sec-now"), nowPanel(active));
   put($("#sec-system"), sysPanel(info));
@@ -415,8 +437,11 @@ function renderAll() {
   put($("#sec-queue"), queuePanel(pc));
   put($("#evBody"), timeline(S.events.events) + pager("pageEv", S.events));
   put($("#histBody"), jobsTable(S.jobs.jobs) + pager("pageJobs", S.jobs));
-  if (!$("#setForm")) renderSettings();
   markNav();
+  if (pendingScroll) {  // 다른 페이지에서 대시보드 구역 메뉴를 누름
+    const sec = pendingScroll; pendingScroll = null;
+    requestAnimationFrame(() => { if (sec === "top") window.scrollTo({ top: 0 }); else document.getElementById(sec)?.scrollIntoView({ block: "start" }); });
+  }
 }
 
 // ---- 지표 띠
@@ -571,7 +596,7 @@ function pcPanel(pc, info) {
       <dt>${ic("download")}PC 앱</dt><dd>${ver}</dd>
     </dl>
     <div>${pc.remote_url ? `<a class="btn ghost remote" href="${esc(pc.remote_url)}" target="_blank" rel="noopener">${ic("remote")}원격 제어 (SID Remote)${ic("external")}</a>`
-      : `<a class="btn ghost remote" href="#/" data-sec="sec-settings">${ic("link")}SID Remote 주소 연결하기</a><div class="remote-hint">주소를 넣으면 여기서 바로 원격 제어 화면을 열 수 있어요.</div>`}</div></div>`;
+      : `<a class="btn ghost remote" href="#/settings">${ic("link")}SID Remote 주소 연결하기</a><div class="remote-hint">주소를 넣으면 여기서 바로 원격 제어 화면을 열 수 있어요.</div>`}</div></div>`;
 }
 
 // ---- 렌더링 대기열
@@ -594,7 +619,7 @@ function queuePanel(pc) {
     ? `<button class="btn ghost sm" data-cmd="queue_pause">${ic("pause")}대기열 일시정지</button>`
     : st.left ? `<button class="btn sm play" data-cmd="queue_resume">${ic("play")}${q.paused ? "대기열 다시 시작" : "대기열 시작"}</button>` : "";
   const head = `<div class="ph"><h2>${ic("queue")}렌더링 대기열 <span class="dim num">${st.left || ""}</span></h2>
-    <div class="sp">${st.text ? `<span class="chip ${st.cls}">${esc(st.text)}</span>` : ""}${ctl}</div></div>`;
+    <div class="sp">${st.text ? `<span class="chip ${st.cls}">${esc(st.text)}</span>` : ""}${ctl}<a class="btn ghost sm" href="#/queue">자세히${ic("right")}</a></div></div>`;
   if (!files.length) return head + `<div class="empty-note">대기열이 비어 있어요. PC의 트레이 아이콘을 오른쪽 클릭하고 '렌더링 대기열'에서 .max 파일을 추가하면 순서대로 백그라운드 렌더링해요.</div>`;
   const mv = (f, dd, name) => pc.online ? `<button class="btn ghost icon sm" aria-label="${dd < 0 ? "위로" : "아래로"}" data-cmd="queue_move" data-args='${JSON.stringify({ file: f.id, dir: dd })}'>${ic(name)}</button>` : "";
   return head + `<div class="qlist">${files.map((f, i) => {
@@ -710,61 +735,6 @@ function timeline(events) {
 }
 
 // ---- 설정
-function renderSettings() {
-  const pc = S.pc;
-  $("#sec-settings").innerHTML = `<div class="ph"><h2>${ic("settings")}설정</h2></div>
-    <form id="setForm" class="set-grid">
-      <div class="field"><label for="sName">PC 이름</label><input id="sName" name="name" value="${esc(pc.name)}"></div>
-      <div class="field"><label for="sRemote">SID Remote 접속 주소</label><input id="sRemote" name="remote_url" placeholder="https://" value="${esc(pc.remote_url || "")}"></div>
-      <div class="set-actions"><button type="button" class="btn danger" id="pcDel">${ic("trash")}PC 연결 끊기</button><button class="btn">${ic("check")}저장</button></div>
-    </form>
-    <div class="err" id="setMsg" style="color:var(--dim);margin-top:6px"></div>
-    <div class="pair" id="pairBox"><span>PC를 바꾸거나 다시 연결해야 하면 연결 코드를 만들어 PC 앱 설정 창에 입력하세요.</span>
-      <button class="btn ghost sm" id="mkCode">${ic("link")}연결 코드 만들기</button></div>
-    <form class="pwbox" id="pwForm" autocomplete="on">
-      <div class="pw-head"><b>관리자 비밀번호</b><span class="dim" id="pwInfo"></span></div>
-      <input type="text" name="username" value="SID RenderFarm" autocomplete="username" hidden>
-      <div class="pw-grid">
-        <div class="field"><label for="pwCur">지금 비밀번호</label><input id="pwCur" type="password" autocomplete="current-password" required></div>
-        <div class="field"><label for="pwNew">새 비밀번호 (8자 이상)</label><input id="pwNew" type="password" autocomplete="new-password" minlength="8" required></div>
-        <div class="field"><label for="pwNew2">새 비밀번호 확인</label><input id="pwNew2" type="password" autocomplete="new-password" minlength="8" required></div>
-        <button class="btn">${ic("check")}비밀번호 바꾸기</button>
-      </div>
-      <div class="err" id="pwMsg" role="alert"></div>
-      <div class="faint" style="font-size:12px">바꾸면 이 기기를 빼고 다른 기기는 모두 로그아웃돼요. 5번 틀리면 10분 동안 로그인할 수 없어요.</div>
-    </form>`;
-  api("/api/settings").then((r) => { const el = $("#pwInfo"); if (el) el.textContent = r.password_changed ? `${stamp(r.password_changed)}에 바꿈` : "아직 처음 설정한 비밀번호를 쓰고 있어요"; }).catch(() => {});
-  $("#pwForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const msg = $("#pwMsg");
-    msg.style.color = "";
-    if ($("#pwNew").value !== $("#pwNew2").value) { msg.textContent = "새 비밀번호 두 칸이 서로 달라요"; return; }
-    const btn = $("#pwForm button");
-    btn.disabled = true;
-    try {
-      await api("/api/settings/password", { method: "POST", body: { current: $("#pwCur").value, next: $("#pwNew").value } });
-      e.target.reset();
-      msg.style.color = "var(--done)";
-      msg.textContent = "비밀번호를 바꿨어요. 다음 로그인부터 새 비밀번호를 쓰세요.";
-      $("#pwInfo").textContent = "방금 바꿈";
-    } catch (err) { if (err.message !== "login") msg.textContent = err.message; }
-    btn.disabled = false;
-  });
-  $("#setForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const f = new FormData(e.target);
-    await api(`/api/pcs/${pc.id}`, { method: "PATCH", body: { name: f.get("name"), remote_url: f.get("remote_url") } });
-    $("#setMsg").textContent = "저장했어요.";
-    setTimeout(() => { const m = $("#setMsg"); if (m) m.textContent = ""; }, 3000);
-    tick();
-  });
-  $("#pcDel").addEventListener("click", async () => {
-    if (!confirm(`'${pc.name}' PC 연결을 끊고 모든 렌더링 기록을 삭제할까요? 되돌릴 수 없어요.`)) return;
-    await api(`/api/pcs/${pc.id}`, { method: "DELETE" });
-    S.pcId = null; store.set("sid.pc", null); built = false; tick();
-  });
-  $("#mkCode").addEventListener("click", () => pairCode($("#pairBox"), pc.name));
-}
 async function pairCode(box, name) {
   const r = await api("/api/pcs/pair", { method: "POST", body: { name } });
   box.innerHTML = `<span class="code">${r.code}</span>
@@ -775,7 +745,7 @@ async function pairCode(box, name) {
 
 // ---- 첫 연결
 function renderOnboard() {
-  built = false;
+  builtView = "onboard";
   S.pc = null;
   $("#topTitle").textContent = "PC 연결";
   $("#synced").innerHTML = `<i class="dot"></i>연결된 PC 없음`;
@@ -793,6 +763,320 @@ function renderOnboard() {
       <button class="btn" style="min-height:44px">연결 코드 만들기</button></form>
     <div class="pair" id="obCode" style="justify-content:center;border:0"></div></section>`;
   $("#obForm").addEventListener("submit", (e) => { e.preventDefault(); pairCode($("#obCode"), $("#obName").value); });
+}
+
+// ------------------------------------------------------------------ 페이지: 렌더링 대기열 · 이벤트 · 설정
+// 왼쪽 메뉴를 누르면 오른쪽 화면이 그 페이지로 바뀐다 (대시보드는 그대로)
+const SKEL_PAGE = `<div class="skel page-skel" style="grid-column:1/-1" aria-busy="true" aria-label="불러오는 중">
+  <i class="sk" style="height:30px;width:240px;border-radius:8px"></i><i class="sk" style="height:16px;width:420px;border-radius:6px"></i>
+  <i class="sk" style="height:64px;border-radius:14px;margin-top:10px"></i><i class="sk" style="height:220px;border-radius:16px"></i><i class="sk" style="height:220px;border-radius:16px"></i></div>`;
+function pageShell(view, title, sub, right = "") {
+  if (builtView !== view) {
+    builtView = view;
+    main.__h = null; main.removeAttribute("aria-busy");
+    main.innerHTML = `<section class="pagehead"><div><h1>${title}</h1><p id="pageSub" class="dim"></p></div><div class="sp" id="pageRight"></div></section>
+      <div class="pagebody" id="pageBody"></div>`;
+  }
+  put($("#pageSub"), sub);
+  put($("#pageRight"), right);
+  return $("#pageBody");
+}
+
+// ---- 렌더링 대기열 페이지
+async function queuePage(pc0) {
+  const d = await api(`/api/pcs/${pc0.id}?since=${dayStart(0)}`);
+  const pc = d.pc;
+  S.pc = pc; S.d = d;
+  const active = d.jobs.find((j) => j.status === "active");
+  renderChrome(pc, active);
+  setNav();
+  const q = pc.queue;
+  const files = (q && q.files) || [];
+  const st = queueState(q);
+  const allTasks = files.flatMap((f) => f.tasks);
+  const on = allTasks.filter((t) => t.enabled);
+  const etaSum = on.filter((t) => t.status === "waiting").reduce((a, t) => a + (t.eta || 0), 0);
+  const sched = q && q.schedule && q.schedule.mode === "window" ? `예약 시간대 ${q.schedule.start}~${q.schedule.end}${q.in_window ? " (지금 렌더링 가능)" : " (지금은 대기)"}` : "등록하면 바로 렌더링";
+  const ctl = !pc.online || !files.length ? "" : q.running && !q.paused
+    ? `<button class="btn ghost" data-cmd="queue_pause">${ic("pause")}대기열 일시정지</button>`
+    : st.left ? `<button class="btn play" data-cmd="queue_resume">${ic("play")}${q.paused ? "대기열 다시 시작" : "대기열 시작"}</button>` : "";
+  const body = pageShell("queue", "렌더링 대기열",
+    files.length ? `${esc(st.text || "시작 전")} · ${esc(sched)}` : "PC의 '렌더링 대기열' 창에 등록한 파일이 순서대로 백그라운드 렌더링돼요.",
+    `${st.text ? `<span class="chip ${st.cls}">${esc(st.text)}</span>` : ""}${ctl}`);
+  if (!files.length) {
+    put(body, `<div class="panel empty-big">${ic("queue")}<b>대기열이 비어 있어요</b>
+      <span>PC 트레이 아이콘을 오른쪽 클릭하고 '렌더링 대기열…'을 열어 .max 파일을 끌어다 놓으면 여기에 나타나요.</span></div>`);
+    return;
+  }
+  const mv = (f, dd, name) => pc.online ? `<button class="btn ghost icon sm" aria-label="${dd < 0 ? "위로" : "아래로"}" data-cmd="queue_move" data-args='${JSON.stringify({ file: f.id, dir: dd })}'>${ic(name)}</button>` : "";
+  const stat = (label, v, sub = "") => `<div class="qs"><span class="dim">${label}</span><b class="num">${v}</b>${sub ? `<small class="faint">${sub}</small>` : ""}</div>`;
+  put(body, `<div class="qstats panel">
+      ${stat("파일", files.length)}${stat("렌더링할 작업", on.length, allTasks.length > on.length ? `제외 ${allTasks.length - on.length}` : "")}
+      ${stat("완료", on.filter((t) => t.status === "done").length)}${stat("남음", st.left)}
+      ${stat("문제", on.filter((t) => t.status === "failed" || t.status === "skipped").length)}
+      ${stat("남은 예상 시간", etaSum ? fmtDur(etaSum) : "—", etaSum ? "이전 렌더링 기준" : "")}</div>
+    ${files.map((f, i) => {
+      const bad = f.scan === "failed" ? "error" : f.warnings && f.warnings.length ? "warn" : "";
+      return `<section class="panel qcard">
+        <div class="qcard-h"><span class="qnum">${i + 1}</span>
+          <div class="qname"><b>${esc(f.name)}</b><div class="qpath">${esc(f.path)}${copyBtn(f.path)}</div></div>
+          <span class="qmove">${i > 0 ? mv(f, -1, "up") : ""}${i < files.length - 1 ? mv(f, 1, "down") : ""}</span></div>
+        <div class="qcheck ${bad || (f.scan === "done" ? "ok-t" : "")}">${esc(String(f.check || "").replace(/^[^\p{L}\p{N}]+/u, ""))}</div>
+        ${(f.warnings || []).length > 1 ? `<ul class="qwarn">${f.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+        <table class="list qtable"><thead><tr><th>렌더링</th><th>카메라</th><th>프레임</th><th>상태</th><th>예상 시간</th><th>메모</th></tr></thead><tbody>
+        ${f.tasks.map((t) => {
+          const [lbl, cls] = Q_STATUS[t.status] || [t.status, ""];
+          const open = t.job && t.status !== "waiting" && t.enabled;
+          return `<tr class="${t.enabled ? "" : "off"}" ${open ? `data-job-open="${esc(pc.id)}.${esc(t.job)}" tabindex="0"` : ""}>
+            <td class="inc">${t.enabled ? `<span class="chip ok">${ic("check")}포함</span>` : `<span class="chip">제외</span>`}</td>
+            <td class="cam">${ic("camera")}${esc(t.camera || "현재 뷰")}</td>
+            <td class="num">${esc(t.frames)}</td>
+            <td>${t.enabled ? `<span class="chip ${cls}">${lbl}</span>` : "—"}</td>
+            <td>${t.eta && t.enabled ? `약 ${fmtDur(t.eta)}` : "—"}</td>
+            <td class="msg">${esc(t.message || "")}</td></tr>`;
+        }).join("")}</tbody></table></section>`;
+    }).join("")}
+    <p class="faint pagenote">파일 추가, 카메라 포함·제외, 프레임·저장경로 편집은 PC의 '렌더링 대기열' 창에서 해요. 여기서는 순서 변경과 일시정지·다시 시작을 할 수 있어요.</p>`);
+}
+
+// ---- 이벤트 페이지
+const EV_GROUPS = [["", "전체"], ["problem", "문제"], ["done", "완료"], ["start", "시작"], ["remote", "원격 제어"], ["system", "PC·시스템"]];
+async function eventsPage(pc0) {
+  const whenSince = S.evWhen === "today" ? dayStart(0) : S.evWhen === "week" ? dayStart(6) : 0;
+  const qs = new URLSearchParams({ pc: pc0.id, page: S.evPage, per: 20, ...(S.evGroup ? { group: S.evGroup } : {}),
+    ...(S.evQ ? { q: S.evQ } : {}), ...(whenSince ? { since: whenSince } : {}) });
+  const ev = await api(`/api/events?${qs}`);
+  renderChrome(pc0, (pc0.active || [])[0]);
+  setNav();
+  const first = builtView !== "events";
+  const body = pageShell("events", "이벤트", `렌더링 시작·완료·문제, 원격 제어, PC 연결 기록이 시간순으로 쌓여요. 모두 ${ev.total}건`);
+  if (first) {
+    body.innerHTML = `<div class="evtools panel">
+        <div class="seg" role="tablist" aria-label="이벤트 종류">${EV_GROUPS.map(([k, v]) => `<button role="tab" data-evg="${k}">${v}</button>`).join("")}</div>
+        <select id="evWhen" aria-label="기간"><option value="all">전체 기간</option><option value="today">오늘</option><option value="week">최근 7일</option></select>
+        <label class="evsearch">${ic("search")}<input id="evQ" type="search" placeholder="파일 이름·내용으로 찾기" value="${esc(S.evQ)}"></label></div>
+      <div id="evList"></div>`;
+    $$("[data-evg]").forEach((b) => b.addEventListener("click", () => { S.evGroup = b.dataset.evg; S.evPage = 0; tick(); }));
+    $("#evWhen").value = S.evWhen;
+    $("#evWhen").addEventListener("change", (e) => { S.evWhen = e.target.value; S.evPage = 0; tick(); });
+    let t = null;
+    $("#evQ").addEventListener("input", (e) => { clearTimeout(t); t = setTimeout(() => { S.evQ = e.target.value.trim(); S.evPage = 0; tick(); }, 300); });
+    body.addEventListener("click", (e) => {
+      const p = e.target.closest("[data-page-key]");
+      if (!p || p.disabled) return;
+      S[p.dataset.pageKey] = Math.max(0, Number(p.dataset.page)); tick(); window.scrollTo({ top: 0 });
+    });
+  }
+  $$("[data-evg]").forEach((b) => b.classList.toggle("on", b.dataset.evg === S.evGroup));
+  put($("#evList"), evDetail(ev.events) + pager("evPage", ev));
+}
+function evDetail(events) {
+  if (!events.length) return `<div class="panel empty-big">${ic("bell")}<b>조건에 맞는 이벤트가 없어요</b></div>`;
+  const days = new Map();
+  for (const e of events) {
+    const d = new Date(e.ts * 1000);
+    const key = `${d.getMonth() + 1}월 ${d.getDate()}일 (${"일월화수목금토"[d.getDay()]})${d.toDateString() === new Date().toDateString() ? " · 오늘" : ""}`;
+    if (!days.has(key)) days.set(key, []);
+    days.get(key).push(e);
+  }
+  const sec = (ts) => { const d = new Date(ts * 1000); return `${clock(ts)}:${pad(d.getSeconds())}`; };
+  const levelName = { error: ["문제", "error"], warn: ["주의", "warn"], ok: ["완료", "ok"], info: ["알림", ""] };
+  return [...days.entries()].map(([day, list]) => `<section class="panel evday"><h2>${day}<span class="faint num">${list.length}건</span></h2>
+    <ul class="evlist">${list.map((e) => {
+      const [cls, icon] = evIcon(e);
+      const [lv, lc] = levelName[e.level] || ["", ""];
+      const title = esc(String(e.title || "").replace(/^[^\p{L}\p{N}]+/u, "").replace(/ · [^·]*$/, ""));
+      const lines = String(e.body || "").split("\n").filter((x) => x && !x.startsWith("🔗"));
+      const jobName = e.job_scene ? base(e.job_scene) + (e.job_camera ? ` · ${e.job_camera}` : "") : "";
+      return `<li class="evrow"><span class="t num">${sec(e.ts)}</span><span class="ic ${cls}">${ic(icon)}</span>
+        <div class="c"><div class="evtitle"><b>${title}</b>${lv && lc ? `<span class="chip ${lc}">${lv}</span>` : ""}</div>
+          ${lines.length ? `<div class="bd">${esc(lines.join("\n"))}</div>` : ""}
+          ${e.job_id ? `<a class="evjob" href="#/job/${esc(e.job_id)}">${ic(e.job_app === "ae" ? "render" : "frames")}${esc(jobName || "렌더링 상세")}${ic("right")}</a>` : ""}</div></li>`;
+    }).join("")}</ul></section>`).join("");
+}
+
+// ---- 설정 페이지
+const SET_TABS = [["general", "일반", "settings"], ["notify", "알림", "bell"], ["security", "보안", "lock"]];
+const KIND_INFO = [
+  ["start", "렌더링 시작", "렌더링이 시작되면 씬 이름과 프레임 범위를 보내요."],
+  ["progress", "진행률", "정해 둔 간격마다 진행률과 남은 시간을 보내요."],
+  ["done", "렌더링 완료", "정상으로 끝나면 마지막 프레임 이미지와 함께 보내요."],
+  ["problem", "오류·강제 종료", "오류로 멈추거나, 프로그램이 꺼지거나, 프레임이 빠졌을 때 보내요."],
+  ["user_stop", "사용자 중지", "PC나 웹에서 직접 렌더링을 멈췄을 때 보내요."],
+  ["stall", "멈춤 의심", "한동안 새 프레임이 안 나오거나 CPU가 멈췄을 때, 다시 진행될 때 보내요."],
+  ["disk", "저장 공간 부족", "출력 드라이브 용량이 모자라거나 모자랄 것 같을 때 보내요."],
+  ["queue", "렌더링 대기열", "대기열 항목을 건너뛰었거나 대기열이 다 끝났을 때 보내요."],
+  ["offline", "PC 연결 끊김", "렌더링 중에 PC 신호가 끊기거나 다시 연결됐을 때 보내요."],
+  ["update", "PC 앱 업데이트", "새 버전 설치를 시작하거나 끝냈을 때 보내요."],
+  ["command", "원격 제어 결과", "웹에서 보낸 일시정지·종료 같은 명령의 결과를 보내요."],
+];
+async function settingsPage(pc0) {
+  const d = await api(`/api/pcs/${pc0.id}?since=${dayStart(0)}`);
+  const pc = d.pc;
+  S.pc = pc; S.d = d;
+  const active = d.jobs.find((j) => j.status === "active");
+  renderChrome(pc, active);
+  setNav();
+  const tab = S.tab || "general";
+  const view = `settings:${tab}`;
+  if (builtView !== view) {
+    builtView = null;
+    const body = pageShell("settings", "설정", "PC 연결, 알림, 관리자 비밀번호를 관리해요.");
+    builtView = view;
+    body.innerHTML = `<nav class="tabs" aria-label="설정 메뉴">${SET_TABS.map(([k, v, i]) => `<a href="#/settings${k === "general" ? "" : "/" + k}" class="${k === tab ? "on" : ""}" ${k === tab ? 'aria-current="page"' : ""}>${ic(i)}${v}</a>`).join("")}</nav>
+      <div id="setBody"></div>`;
+    if (tab === "general") setGeneral(pc);
+    else if (tab === "notify") await setNotify(pc);
+    else setSecurity();
+  }
+  if (tab === "notify") notifyApplied(pc);
+}
+function setGeneral(pc) {
+  $("#setBody").innerHTML = `<section class="panel setcard"><h2>PC</h2>
+      <form id="setForm" class="set-grid">
+        <div class="field"><label for="sName">PC 이름</label><input id="sName" name="name" value="${esc(pc.name)}"></div>
+        <div class="field"><label for="sRemote">SID Remote 접속 주소</label><input id="sRemote" name="remote_url" placeholder="https://" value="${esc(pc.remote_url || "")}"></div>
+        <div class="set-actions"><button class="btn">${ic("check")}저장</button></div>
+      </form><div class="err" id="setMsg" style="color:var(--dim);margin-top:6px"></div></section>
+    <section class="panel setcard"><h2>PC 다시 연결</h2>
+      <div class="pair" id="pairBox" style="margin:0;padding:0;border:0"><span>PC를 바꾸거나 다시 연결해야 하면 연결 코드를 만들어 PC 앱 설정 창에 입력하세요.</span>
+        <button class="btn ghost sm" id="mkCode">${ic("link")}연결 코드 만들기</button></div></section>
+    <section class="panel setcard danger-zone"><h2>PC 연결 끊기</h2>
+      <p class="dim">이 PC의 연결을 끊고 렌더링 기록·이벤트·이미지를 모두 지워요. 되돌릴 수 없어요.</p>
+      <button type="button" class="btn danger" id="pcDel">${ic("trash")}PC 연결 끊기</button></section>`;
+  $("#setForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    await api(`/api/pcs/${pc.id}`, { method: "PATCH", body: { name: f.get("name"), remote_url: f.get("remote_url") } });
+    $("#setMsg").textContent = "저장했어요.";
+    setTimeout(() => { const m = $("#setMsg"); if (m) m.textContent = ""; }, 3000);
+    tick();
+  });
+  $("#pcDel").addEventListener("click", async () => {
+    if (!confirm(`'${pc.name}' PC 연결을 끊고 모든 렌더링 기록을 삭제할까요? 되돌릴 수 없어요.`)) return;
+    await api(`/api/pcs/${pc.id}`, { method: "DELETE" });
+    S.pcId = null; store.set("sid.pc", null); builtView = null; location.hash = "#/"; tick();
+  });
+  $("#mkCode").addEventListener("click", () => pairCode($("#pairBox"), pc.name));
+}
+function setSecurity() {
+  $("#setBody").innerHTML = `<section class="panel setcard"><form class="pwbox" id="pwForm" autocomplete="on" style="margin:0;padding:0;border:0">
+      <div class="pw-head"><h2>관리자 비밀번호</h2><span class="dim" id="pwInfo"></span></div>
+      <input type="text" name="username" value="SID RenderFarm" autocomplete="username" hidden>
+      <div class="pw-grid">
+        <div class="field"><label for="pwCur">지금 비밀번호</label><input id="pwCur" type="password" autocomplete="current-password" required></div>
+        <div class="field"><label for="pwNew">새 비밀번호 (8자 이상)</label><input id="pwNew" type="password" autocomplete="new-password" minlength="8" required></div>
+        <div class="field"><label for="pwNew2">새 비밀번호 확인</label><input id="pwNew2" type="password" autocomplete="new-password" minlength="8" required></div>
+        <button class="btn">${ic("check")}비밀번호 바꾸기</button>
+      </div>
+      <div class="err" id="pwMsg" role="alert"></div>
+      <div class="faint" style="font-size:12px">바꾸면 이 기기를 빼고 다른 기기는 모두 로그아웃돼요. 5번 틀리면 10분 동안 로그인할 수 없어요.</div>
+    </form></section>`;
+  api("/api/settings").then((r) => { const el = $("#pwInfo"); if (el) el.textContent = r.password_changed ? `${stamp(r.password_changed)}에 바꿈` : "아직 처음 설정한 비밀번호를 쓰고 있어요"; }).catch(() => {});
+  $("#pwForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("#pwMsg");
+    msg.style.color = "";
+    if ($("#pwNew").value !== $("#pwNew2").value) { msg.textContent = "새 비밀번호 두 칸이 서로 달라요"; return; }
+    const btn = $("#pwForm button");
+    btn.disabled = true;
+    try {
+      await api("/api/settings/password", { method: "POST", body: { current: $("#pwCur").value, next: $("#pwNew").value } });
+      e.target.reset();
+      msg.style.color = "var(--done)";
+      msg.textContent = "비밀번호를 바꿨어요. 다음 로그인부터 새 비밀번호를 쓰세요.";
+      $("#pwInfo").textContent = "방금 바꿈";
+    } catch (err) { if (err.message !== "login") msg.textContent = err.message; }
+    btn.disabled = false;
+  });
+}
+async function setNotify(pc) {
+  const r = await api("/api/settings/notify");
+  S.notify = r.notify;
+  const n = r.notify, t = n.telegram;
+  $("#setBody").innerHTML = `<section class="panel setcard">
+      <div class="setcard-h"><h2>텔레그램 연동</h2><span id="tgState"></span></div>
+      <ol class="steps dim"><li>텔레그램에서 <b>@BotFather</b>에게 <b>/newbot</b>을 보내 봇을 만들고, 받은 토큰을 아래에 넣어요.</li>
+        <li>알림을 받을 채팅방(개인 대화나 단체방)에서 만든 봇에게 아무 메시지나 보내요. 단체방이면 봇을 초대해요.</li>
+        <li>'Chat ID 찾기'를 누르고 채팅방을 고른 뒤 '테스트 보내기'로 확인하고 저장해요.</li></ol>
+      <form id="tgForm" class="tg-grid" autocomplete="off">
+        <div class="field"><label for="tgToken">봇 토큰</label><input id="tgToken" type="password" placeholder="${t.has_token ? `저장됨 ${esc(t.token_hint)} · 바꿀 때만 입력` : "123456789:ABC..."}" autocomplete="off"></div>
+        <div class="field"><label for="tgChat">Chat ID</label><input id="tgChat" value="${esc(t.chat_id)}" placeholder="예: 123456789 또는 -100..."></div>
+        <div class="tg-actions"><button type="button" class="btn ghost" id="tgFind">${ic("search")}Chat ID 찾기</button>
+          <button type="button" class="btn ghost" id="tgTest">${ic("send")}테스트 보내기</button>
+          <button class="btn">${ic("check")}저장</button></div>
+      </form>
+      <div id="tgChats" class="tg-chats"></div>
+      <div class="err" id="tgMsg" role="status"></div>
+      ${t.has_token ? `<button type="button" class="btn danger sm" id="tgClear">${ic("x")}텔레그램 연동 해제</button>` : ""}
+    </section>
+    <section class="panel setcard">
+      <div class="setcard-h"><h2>받을 알림</h2><span class="dim" id="kindMsg"></span></div>
+      <p class="dim" style="margin:0 0 6px">끈 알림도 이 대시보드의 이벤트에는 그대로 남아요. 텔레그램으로만 보내지 않아요.</p>
+      <ul class="toggles">${KIND_INFO.map(([k, label, desc]) => `<li><label class="tgl"><span><b>${label}</b><small>${desc}</small></span>
+          <input type="checkbox" role="switch" data-kind="${k}" ${n.kinds[k] !== false ? "checked" : ""}><i aria-hidden="true"></i></label>
+          ${k === "progress" ? `<div class="seg sm" id="stepSeg" aria-label="진행률 알림 간격">${[[10, "10%마다"], [25, "25%마다"], [50, "50%마다"]].map(([v, l]) => `<button type="button" data-step="${v}" class="${n.progress_step === v ? "on" : ""}">${l}</button>`).join("")}</div>` : ""}</li>`).join("")}</ul>
+      <div class="faint" id="applied" style="font-size:12px;margin-top:10px"></div>
+    </section>`;
+  const msg = (text, ok) => { const m = $("#tgMsg"); m.textContent = text; m.style.color = ok ? "var(--done)" : ""; };
+  const tgState = () => { const s = S.notify.telegram; $("#tgState").innerHTML = s.has_token && s.chat_id ? `<span class="chip ok">${ic("check")}연결됨</span>` : `<span class="chip">연결 안 됨</span>`; };
+  tgState();
+  const val = () => ({ token: $("#tgToken").value.trim(), chat_id: $("#tgChat").value.trim() });
+  $("#tgFind").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      const r = await api("/api/settings/notify/find-chat", { method: "POST", body: val() });
+      if (!r.chats.length) msg("봇에게 온 메시지가 없어요. 텔레그램에서 봇에게 아무 메시지나 보낸 뒤 다시 눌러 주세요.");
+      else { msg(""); $("#tgChats").innerHTML = `<span class="dim">채팅방을 고르세요</span>` + r.chats.map((c) => `<button type="button" class="btn ghost sm" data-chat="${esc(c.id)}">${esc(c.title || c.id)} <span class="faint num">${esc(c.id)}</span></button>`).join(""); }
+    } catch (err) { if (err.message !== "login") msg(err.message); }
+    e.target.disabled = false;
+  });
+  $("#tgChats").addEventListener("click", (e) => { const b = e.target.closest("[data-chat]"); if (b) { $("#tgChat").value = b.dataset.chat; $("#tgChats").innerHTML = ""; msg("Chat ID를 넣었어요. '테스트 보내기'로 확인하고 저장하세요.", true); } });
+  $("#tgTest").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try { await api("/api/settings/notify/test", { method: "POST", body: val() }); msg("테스트 알림을 보냈어요. 텔레그램을 확인하세요.", true); }
+    catch (err) { if (err.message !== "login") msg(err.message); }
+    e.target.disabled = false;
+  });
+  $("#tgForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const v = val();
+    if (!v.chat_id) { msg("Chat ID를 넣어 주세요."); return; }
+    if (!v.token && !S.notify.telegram.has_token) { msg("봇 토큰을 넣어 주세요."); return; }
+    try {
+      const r = await api("/api/settings/notify", { method: "POST", body: v });
+      S.notify = r.notify; $("#tgToken").value = ""; $("#tgToken").placeholder = `저장됨 ${r.notify.telegram.token_hint} · 바꿀 때만 입력`;
+      tgState(); msg("저장했어요. PC 앱이 몇 초 안에 받아서 같은 채팅방으로 알림을 보내요.", true); notifyApplied(S.pc);
+    } catch (err) { if (err.message !== "login") msg(err.message); }
+  });
+  $("#tgClear")?.addEventListener("click", async () => {
+    if (!confirm("텔레그램 연동을 해제할까요? 더 이상 텔레그램으로 알림이 가지 않아요.")) return;
+    const r = await api("/api/settings/notify", { method: "POST", body: { clear: true } });
+    S.notify = r.notify; builtView = null; tick();
+  });
+  const saveKinds = async (extra = {}) => {
+    const kinds = Object.fromEntries($$("[data-kind]").map((x) => [x.dataset.kind, x.checked]));
+    try {
+      const r = await api("/api/settings/notify", { method: "POST", body: { kinds, ...extra } });
+      S.notify = r.notify; $("#kindMsg").textContent = "저장했어요"; notifyApplied(S.pc);
+      setTimeout(() => { const k = $("#kindMsg"); if (k) k.textContent = ""; }, 2500);
+    } catch (err) { if (err.message !== "login") alert(err.message); }
+  };
+  $$("[data-kind]").forEach((x) => x.addEventListener("change", () => saveKinds()));
+  $$("[data-step]").forEach((b) => b.addEventListener("click", () => {
+    $$("[data-step]").forEach((x) => x.classList.toggle("on", x === b));
+    const pr = $('[data-kind="progress"]'); if (pr && !pr.checked) pr.checked = true;
+    saveKinds({ progress_step: Number(b.dataset.step) });
+  }));
+}
+function notifyApplied(pc) {  // PC 앱이 웹의 알림 설정을 받았는지
+  const el = $("#applied");
+  if (!el || !S.notify) return;
+  const info = pc.info || {};
+  if (!S.notify.v) { el.textContent = ""; return; }
+  if (info.agent && isNewer("1.6.8", info.agent)) { el.innerHTML = `${ic("alert")} PC 앱을 v1.6.8 이상으로 업데이트해야 여기서 바꾼 알림이 적용돼요. (지금 v${esc(info.agent)})`; return; }
+  el.innerHTML = String(info.notify_v) === String(S.notify.v) ? `<span class="ok-t">${ic("check")} PC에 적용됐어요</span>`
+    : pc.online ? "PC가 몇 초 안에 받아서 적용해요." : "PC가 다시 연결되면 적용돼요.";
 }
 
 // ------------------------------------------------------------------ 렌더링 상세 (오른쪽 패널)
@@ -845,7 +1129,7 @@ async function drawer(id) {
       <div class="chips">${statusChip(j, pc.online !== false)}<span class="chip">${APP[j.app] || esc(j.app)}</span>${j.camera ? `<span class="chip">${ic("camera")}${esc(j.camera)}</span>` : ""}
         ${j.renderer ? `<span class="chip">${esc(j.renderer)}</span>` : ""}</div></div>
       <div class="ctl">${jobControls(j, pc)}${!active ? `<button class="btn ghost" onclick="window.print()">${ic("print")}리포트 인쇄</button>` : ""}
-        <a class="btn ghost icon" href="#/" aria-label="닫기">${ic("x")}</a></div></div>
+        <a class="btn ghost icon" href="${viewHash()}" aria-label="닫기">${ic("x")}</a></div></div>
     ${cmdStatus(d.commands, j.id)}
     <div class="hero3">
       <div class="panel">${nowP}</div>
@@ -919,8 +1203,19 @@ async function tick() {
   timer = setTimeout(tick, document.hidden ? 30000 : 5000);
 }
 function route() {
-  const m = (location.hash || "").match(/^#\/job\/([\w.\-]+)/);
+  const h = location.hash || "";
+  const m = h.match(/^#\/job\/([\w.\-]+)/);
   drawerId = m ? m[1] : null;
+  if (!drawerId) {  // 렌더링 상세는 지금 페이지 위에 열린다
+    const v = h.match(/^#\/(queue|events|settings)(?:\/(\w+))?/);
+    const view = v ? v[1] : "home";
+    const tab = v && v[1] === "settings" ? (v[2] || "general") : null;
+    if (view !== S.view || tab !== S.tab) {
+      S.view = view; S.tab = tab; builtView = null;
+      if (view !== "home") { window.scrollTo({ top: 0 }); main.__h = null; main.innerHTML = SKEL_PAGE; main.setAttribute("aria-busy", "true"); }
+      else if (!pendingScroll) window.scrollTo({ top: 0 });
+    }
+  }
   const dr = $("#drawer");
   if (drawerId) {
     if (dr.hidden) { $("#drawerPanel").__h = null; $("#drawerPanel").innerHTML = SKEL_DRAWER; }
@@ -932,7 +1227,9 @@ function route() {
   }
   tick();
 }
-$("#drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") location.hash = "#/"; });
+function viewHash() { return S.view === "home" ? "#/" : `#/${S.view}${S.tab && S.tab !== "general" ? "/" + S.tab : ""}`; }
+function closeDrawer() { location.hash = viewHash(); }
+$("#drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") closeDrawer(); });
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
 route();
